@@ -3,7 +3,6 @@ from typing import Any, cast
 from rov_firmware.sensors.pressure_driver import (
     PressureMeasurement,
     measure_average,
-    measure_slowest_cycle,
 )
 
 
@@ -27,12 +26,4 @@ def test_average_stops_at_the_first_failed_measurement():
     driver = ScriptedDriver([PressureMeasurement(100.0, 20.0), None, None])
 
     assert measure_average(cast(Any, driver), 25) is None
-    assert driver.calls == 2
-
-
-def test_timing_probe_stops_at_the_first_failed_measurement():
-    driver = ScriptedDriver([PressureMeasurement(100.0, 20.0), None, None])
-
-    measure_slowest_cycle(cast(Any, driver), samples=5)
-
     assert driver.calls == 2

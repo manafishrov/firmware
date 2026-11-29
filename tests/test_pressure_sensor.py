@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -182,3 +183,40 @@ def test_detection_reports_every_sensor_when_none_respond():
 
     with pytest.raises(OSError, match=r"SMP2000: .*; MS5837: "):
         open_pressure_driver(cast(Any, drivers))
+
+
+def test_initialize_detects_the_sensor_and_zeroes_depth(rov_state, monkeypatch):
+    toasts = []
+    monkeypatch.setattr(pressure_module, "toast_error", lambda **kw: toasts.append(kw))
+    smp2000 = FakeDriver(connected=False)
+    ms5837 = FakeDriver(name="MS5837", read_frequency=15)
+    ms5837.pressure_kpa = 99.5
+    sensor = PressureSensor(rov_state, drivers=(smp2000, ms5837))
+
+    asyncio.run(sensor.initialize())
+
+    assert sensor.sensor is ms5837
+    assert sensor.surface_pressure_pa == pytest.approx(99_500.0)
+    assert rov_state.system_health.pressure_sensor_healthy
+    assert not toasts
+
+
+def test_initialize_without_a_sensor_reports_it_unhealthy(rov_state, monkeypatch):
+    toasts = []
+    monkeypatch.setattr(pressure_module, "toast_error", lambda **kw: toasts.append(kw))
+    sensor = PressureSensor(
+        rov_state,
+        drivers=(
+            FakeDriver(connected=False),
+            FakeDriver(name="MS5837", read_frequency=15, connected=False),
+        ),
+    )
+    rov_state.system_health.pressure_sensor_healthy = True
+
+    asyncio.run(sensor.initialize())
+
+    assert sensor.sensor is None
+    assert not rov_state.system_health.pressure_sensor_healthy
+    assert [toast["content"].message_key for toast in toasts] == [
+        "toasts_pressure_sensor_init_failed"
+    ]
