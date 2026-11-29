@@ -136,12 +136,19 @@ class Smp2000:
         """
         self.close()
         self._bus = SMBus(self.bus_number)
-        frame = self._measure_frame()
-        if frame is None:
-            message = "SMP2000 did not complete a conversion within the timeout"
-            raise Smp2000Error(message)
-        if frame.fault:
-            message = "SMP2000 reports a diagnostic fault"
+        try:
+            frame = self._measure_frame()
+        except Exception:
+            self.close()
+            raise
+        if frame is None or not frame.valid:
+            self.close()
+            if frame is None:
+                message = "SMP2000 did not complete a conversion within the timeout"
+            elif frame.fault:
+                message = "SMP2000 reports a diagnostic fault"
+            else:
+                message = f"SMP2000 returned status {frame.status}, expected valid"
             raise Smp2000Error(message)
 
     def close(self) -> None:
@@ -194,23 +201,22 @@ class Smp2000:
     def measure_average(self, samples: int) -> float | None:
         """Average the pressure over several measurements.
 
-        Measurements that fail are skipped rather than counted, so the result
-        is the mean of however many succeeded.
+        Stops at the first measurement that times out, so a misbehaving sensor
+        cannot hold up the caller for every remaining sample.
 
         Args:
-            samples: How many measurements to attempt.
+            samples: How many measurements to take.
 
         Returns:
-            Mean pressure in kilopascal, or None if every measurement failed.
+            Mean pressure in kilopascal, or None if a measurement failed.
         """
-        readings = [
-            measurement.pressure_kpa
-            for measurement in (self.measure() for _ in range(samples))
-            if measurement is not None
-        ]
-        if not readings:
-            return None
-        return sum(readings) / len(readings)
+        total = 0.0
+        for _ in range(samples):
+            measurement = self.measure()
+            if measurement is None:
+                return None
+            total += measurement.pressure_kpa
+        return total / samples
 
     def measure_conversion_time(self, samples: int = TIMING_PROBE_SAMPLES) -> float:
         """Time a few complete measurement cycles.
@@ -219,13 +225,16 @@ class Smp2000:
             samples: How many measurement cycles to time.
 
         Returns:
-            The slowest cycle observed, in seconds.
+            The slowest cycle observed, in seconds. A cycle that times out ends
+            the probe, since it is already slower than any usable rate.
         """
         slowest = 0.0
         for _ in range(samples):
             started = time.perf_counter()
-            _ = self.measure()
+            measurement = self.measure()
             slowest = max(slowest, time.perf_counter() - started)
+            if measurement is None:
+                break
         return slowest
 
     def to_kilopascal(self, counts: int) -> float:
