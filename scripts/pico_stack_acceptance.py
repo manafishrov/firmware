@@ -29,7 +29,6 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from rov_firmware import esc_recovery, pico_protocol as wire
-from rov_firmware.constants import PRESSURE_SENSOR_READ_FREQUENCY
 from rov_firmware.models.actions import DirectionVector
 from rov_firmware.models.config import PartialRovConfig, RovConfig
 from rov_firmware.pico_control import PicoControl
@@ -55,11 +54,10 @@ from rov_firmware.websocket.state import websocket_state
 START_TIMEOUT = 15.0
 STEP_TIMEOUT = 5.0
 LEASE_WAIT = 0.35
+# The pressure rate depends on which sensor is fitted, so its limits are added
+# once the sensor is detected.
+PRESSURE_RATE_TOLERANCE_HZ = 2
 RATE_LIMITS = {
-    "pressure_hz": (
-        PRESSURE_SENSOR_READ_FREQUENCY - 2,
-        PRESSURE_SENSOR_READ_FREQUENCY + 2,
-    ),
     "telemetry_hz": (55, 65),
     "control_write_hz": (55, 65),
 }
@@ -652,10 +650,15 @@ async def run(args: argparse.Namespace, report: dict[str, Any]) -> None:
             )
             control._reset_connection()  # Keep emergency neutral available even if pressure init fails.
             await pressure.initialize()
-            require(
-                state.system_health.pressure_sensor_healthy,
-                "Real pressure sensor initialization failed",
+            sensor = pressure.sensor
+            if sensor is None or not state.system_health.pressure_sensor_healthy:
+                msg = "Real pressure sensor initialization failed"
+                raise AcceptanceError(msg)
+            RATE_LIMITS["pressure_hz"] = (
+                sensor.read_frequency - PRESSURE_RATE_TOLERANCE_HZ,
+                sensor.read_frequency + PRESSURE_RATE_TOLERANCE_HZ,
             )
+            report["pressure_sensor"] = sensor.name
             # Reuse the exact production acquisition/derivative loop. It has no stop API.
             threading.Thread(
                 target=pressure._blocking_read_loop,

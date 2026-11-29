@@ -1,9 +1,8 @@
 """SMP2000 digital pressure sensor driver.
 
-Protocol-level driver for the SMP2000 I2C pressure sensor. It knows nothing
-about the ROV: give it the range the part was calibrated for and it returns
-kilopascal and degrees Celsius, leaving depth, fluid density and health
-reporting to the caller.
+Protocol-level driver for the SMP2000 I2C pressure sensor. Give it the range
+the part was calibrated for and it returns kilopascal and degrees Celsius,
+leaving depth, fluid density and health reporting to the caller.
 
 The frame layout and conversion formulas follow the vendor SMP3011
 communication instruction, which the supplier confirms applies to this part.
@@ -35,6 +34,8 @@ from typing import Final, NamedTuple, cast
 
 from smbus2 import SMBus, i2c_msg
 
+from .pressure_driver import PressureMeasurement
+
 
 SMP2000_I2C_ADDRESS: Final = 0x78
 FRAME_SIZE: Final = 6
@@ -56,8 +57,6 @@ STATUS_DIAGNOSTIC_FAULT: Final = 3
 TEMPERATURE_FULL_SCALE: Final = 65536.0
 TEMPERATURE_MIN_C: Final = -40.0
 TEMPERATURE_MAX_C: Final = 150.0
-
-TIMING_PROBE_SAMPLES: Final = 5
 
 
 class Smp2000Calibration(NamedTuple):
@@ -100,15 +99,16 @@ class Smp2000Frame(NamedTuple):
         return self.status == STATUS_DIAGNOSTIC_FAULT
 
 
-class Smp2000Measurement(NamedTuple):
-    """A converted pressure and temperature sample."""
-
-    pressure_kpa: float
-    temperature_c: float
-
-
 class Smp2000:
     """SMP2000 pressure sensor on an I2C bus."""
+
+    name: str = "SMP2000"
+    # The 0xB3 conversion takes ~41 ms, so 20 Hz leaves ~9 ms of headroom per
+    # sample. At that rate its ~1.2 mm of depth noise makes the raw depth
+    # derivative noisy (~33 mm/s); a 0.1 s time constant filters that to
+    # ~16 mm/s while adding only ~0.1 s of lag.
+    read_frequency: int = 20
+    depth_derivative_ema_tau: float = 0.1
 
     def __init__(
         self,
@@ -183,7 +183,7 @@ class Smp2000:
             temperature_counts=(data[4] << 8) | data[5],
         )
 
-    def measure(self) -> Smp2000Measurement | None:
+    def measure(self) -> PressureMeasurement | None:
         """Take one pressure and temperature measurement.
 
         Returns:
@@ -193,49 +193,10 @@ class Smp2000:
         frame = self._measure_frame()
         if frame is None or not frame.valid:
             return None
-        return Smp2000Measurement(
+        return PressureMeasurement(
             pressure_kpa=self.to_kilopascal(frame.pressure_counts),
             temperature_c=to_celsius(frame.temperature_counts),
         )
-
-    def measure_average(self, samples: int) -> float | None:
-        """Average the pressure over several measurements.
-
-        Stops at the first measurement that times out, so a misbehaving sensor
-        cannot hold up the caller for every remaining sample.
-
-        Args:
-            samples: How many measurements to take.
-
-        Returns:
-            Mean pressure in kilopascal, or None if a measurement failed.
-        """
-        total = 0.0
-        for _ in range(samples):
-            measurement = self.measure()
-            if measurement is None:
-                return None
-            total += measurement.pressure_kpa
-        return total / samples
-
-    def measure_conversion_time(self, samples: int = TIMING_PROBE_SAMPLES) -> float:
-        """Time a few complete measurement cycles.
-
-        Args:
-            samples: How many measurement cycles to time.
-
-        Returns:
-            The slowest cycle observed, in seconds. A cycle that times out ends
-            the probe, since it is already slower than any usable rate.
-        """
-        slowest = 0.0
-        for _ in range(samples):
-            started = time.perf_counter()
-            measurement = self.measure()
-            slowest = max(slowest, time.perf_counter() - started)
-            if measurement is None:
-                break
-        return slowest
 
     def to_kilopascal(self, counts: int) -> float:
         """Convert a raw pressure count to kilopascal.

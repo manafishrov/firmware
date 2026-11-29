@@ -8,7 +8,6 @@ from rov_firmware.sensors.smp2000 import (
     Smp2000Calibration,
     Smp2000Error,
     Smp2000Frame,
-    Smp2000Measurement,
     to_celsius,
 )
 
@@ -87,17 +86,3 @@ def test_open_rejects_a_conversion_that_times_out(monkeypatch):
         sensor.open()
 
     assert buses[0].closed
-
-
-def test_average_stops_at_the_first_timed_out_measurement(monkeypatch):
-    calls = []
-
-    def measure():
-        calls.append(None)
-        return None if len(calls) == 2 else Smp2000Measurement(100.0, 20.0)
-
-    sensor, _ = _sensor_with_frames(monkeypatch, [])
-    monkeypatch.setattr(sensor, "measure", measure)
-
-    assert sensor.measure_average(25) is None
-    assert len(calls) == 2

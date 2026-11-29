@@ -9,18 +9,22 @@ from rov_firmware.constants import (
     PRESSURE_SENSOR_RECONNECT_INTERVAL_S,
 )
 from rov_firmware.sensors import pressure as pressure_module
-from rov_firmware.sensors.pressure import PressureSensor
-from rov_firmware.sensors.smp2000 import Smp2000Measurement
+from rov_firmware.sensors.pressure import PressureSensor, open_pressure_driver
+from rov_firmware.sensors.pressure_driver import PressureMeasurement
 
 
 class StopLoopError(Exception):
     pass
 
 
-class FakeSmp2000:
-    def __init__(self):
-        self.connected = True
+class FakeDriver:
+    def __init__(self, name="SMP2000", read_frequency=20, connected=True):
+        self.name = name
+        self.read_frequency = read_frequency
+        self.depth_derivative_ema_tau = 0.1
+        self.connected = connected
         self.open_calls = 0
+        self.measure_calls = 0
         self.pressure_kpa = 106.325
 
     def open(self):
@@ -29,9 +33,10 @@ class FakeSmp2000:
             raise OSError(121, "Remote I/O error")
 
     def measure(self):
+        self.measure_calls += 1
         if not self.connected:
             raise OSError(5, "Input/output error")
-        return Smp2000Measurement(pressure_kpa=self.pressure_kpa, temperature_c=18.0)
+        return PressureMeasurement(pressure_kpa=self.pressure_kpa, temperature_c=18.0)
 
 
 def run_read_loop(sensor, rov_state, monkeypatch, script, stop_at):
@@ -58,8 +63,8 @@ def run_read_loop(sensor, rov_state, monkeypatch, script, stop_at):
 
 
 def test_pressure_sensor_reconnects_after_being_unplugged(rov_state, monkeypatch):
-    smp2000 = FakeSmp2000()
-    sensor = PressureSensor(rov_state)
+    smp2000 = FakeDriver()
+    sensor = PressureSensor(rov_state, drivers=(smp2000,))
     sensor.sensor = cast(Any, smp2000)
     # The fake reads 5 kPa above this reference, so depth should stay put while
     # the sensor drops out and comes back. The loop picks the density itself
@@ -83,9 +88,8 @@ def test_pressure_sensor_reconnects_after_being_unplugged(rov_state, monkeypatch
 
 
 def test_pressure_sensor_missing_at_boot_is_retried(rov_state, monkeypatch):
-    smp2000 = FakeSmp2000()
-    sensor = PressureSensor(rov_state)
-    monkeypatch.setattr(pressure_module, "Smp2000", lambda _calibration: smp2000)
+    smp2000 = FakeDriver()
+    sensor = PressureSensor(rov_state, drivers=(smp2000,))
     rov_state.system_health.pressure_sensor_healthy = False
 
     run_read_loop(sensor, rov_state, monkeypatch, lambda _now: None, stop_at=12.0)
@@ -96,8 +100,8 @@ def test_pressure_sensor_missing_at_boot_is_retried(rov_state, monkeypatch):
 
 def test_reconnect_does_not_rezero_the_surface_reference(rov_state, monkeypatch):
     # An outage that ends underwater must not re-zero depth at that depth.
-    smp2000 = FakeSmp2000()
-    sensor = PressureSensor(rov_state)
+    smp2000 = FakeDriver()
+    sensor = PressureSensor(rov_state, drivers=(smp2000,))
     sensor.sensor = cast(Any, smp2000)
     sensor.surface_pressure_pa = 99_000.0
     rov_state.system_health.pressure_sensor_healthy = True
@@ -113,8 +117,8 @@ def test_reconnect_does_not_rezero_the_surface_reference(rov_state, monkeypatch)
 def test_depth_rate_restarts_from_zero_after_a_reconnect(rov_state, monkeypatch):
     # A descent before the outage must not leak into the depth-hold D term once
     # the sensor comes back with the ROV holding still.
-    smp2000 = FakeSmp2000()
-    sensor = PressureSensor(rov_state)
+    smp2000 = FakeDriver()
+    sensor = PressureSensor(rov_state, drivers=(smp2000,))
     sensor.sensor = cast(Any, smp2000)
     rov_state.system_health.pressure_sensor_healthy = True
     rates_after_reconnect = []
@@ -133,3 +137,48 @@ def test_depth_rate_restarts_from_zero_after_a_reconnect(rov_state, monkeypatch)
     assert rates_after_reconnect
     assert rates_after_reconnect[-1] == pytest.approx(0.0)
     assert all(rate == pytest.approx(0.0) for rate in rates_after_reconnect[1:])
+
+
+def test_falls_back_to_the_ms5837_at_its_own_rate(rov_state, monkeypatch):
+    smp2000 = FakeDriver(connected=False)
+    ms5837 = FakeDriver(name="MS5837", read_frequency=15)
+    sensor = PressureSensor(rov_state, drivers=(smp2000, ms5837))
+    rov_state.system_health.pressure_sensor_healthy = False
+    reads_at = {}
+
+    def script(now):
+        reads_at.setdefault(round(now), ms5837.measure_calls)
+
+    run_read_loop(sensor, rov_state, monkeypatch, script, stop_at=22.0)
+
+    assert sensor.sensor is ms5837
+    assert smp2000.measure_calls == 0
+    assert reads_at[21] - reads_at[11] == pytest.approx(150, abs=2)
+
+
+def test_a_reconnect_detects_a_swapped_sensor(rov_state, monkeypatch):
+    smp2000 = FakeDriver()
+    ms5837 = FakeDriver(name="MS5837", read_frequency=15, connected=False)
+    sensor = PressureSensor(rov_state, drivers=(smp2000, ms5837))
+    sensor.sensor = cast(Any, smp2000)
+    rov_state.system_health.pressure_sensor_healthy = True
+
+    def script(now):
+        if now >= 1.0:
+            smp2000.connected = False
+            ms5837.connected = True
+
+    run_read_loop(sensor, rov_state, monkeypatch, script, stop_at=15.0)
+
+    assert sensor.sensor is ms5837
+    assert rov_state.system_health.pressure_sensor_healthy
+
+
+def test_detection_reports_every_sensor_when_none_respond():
+    drivers = (
+        FakeDriver(connected=False),
+        FakeDriver(name="MS5837", read_frequency=15, connected=False),
+    )
+
+    with pytest.raises(OSError, match=r"SMP2000: .*; MS5837: "):
+        open_pressure_driver(cast(Any, drivers))

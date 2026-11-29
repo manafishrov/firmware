@@ -11,28 +11,36 @@ from rov_firmware.constants import (
     SURFACE_PRESSURE_PA,
 )
 from rov_firmware.sensors.pressure import PressureSensor
-from rov_firmware.sensors.smp2000 import Smp2000, Smp2000Measurement
+from rov_firmware.sensors.pressure_driver import PressureDriver, PressureMeasurement
 
 
 class FakeSensor:
+    name = "SMP2000"
+    read_frequency = 20
+    depth_derivative_ema_tau = 0.1
+
     def __init__(self, pressure_kpa, temperature_c=20.0):
         self.pressure_kpa = pressure_kpa
         self.temperature_c = temperature_c
-        self.samples_requested = None
+        self.samples_requested = 0
+
+    def open(self):
+        pass
 
     def measure(self):
-        return Smp2000Measurement(self.pressure_kpa, self.temperature_c)
-
-    def measure_average(self, samples):
-        self.samples_requested = samples
+        self.samples_requested += 1
         if isinstance(self.pressure_kpa, Exception):
             raise self.pressure_kpa
-        return self.pressure_kpa
+        if self.pressure_kpa is None:
+            return None
+        return PressureMeasurement(self.pressure_kpa, self.temperature_c)
 
 
 def _capture(rov_state, pressure_kpa):
     fake = FakeSensor(pressure_kpa)
-    captured = PressureSensor(rov_state)._capture_surface_pressure(cast(Smp2000, fake))
+    captured = PressureSensor(rov_state, drivers=())._capture_surface_pressure(
+        cast(PressureDriver, fake)
+    )
     return captured, fake
 
 
@@ -84,12 +92,12 @@ def test_surface_capture_falls_back_when_the_sensor_errors(rov_state):
 
 
 def test_depth_is_measured_against_the_captured_surface_pressure(rov_state):
-    pressure_sensor = PressureSensor(rov_state)
+    pressure_sensor = PressureSensor(rov_state, drivers=())
     pressure_sensor.surface_pressure_pa = 99_000.0
     pressure_sensor.fluid_density = 1000.0
     # Exactly one metre of water above the captured surface pressure.
     one_metre_down_kpa = (99_000.0 + 1000.0 * GRAVITY) / PASCAL_PER_KILOPASCAL
-    pressure_sensor.sensor = cast(Smp2000, FakeSensor(one_metre_down_kpa))
+    pressure_sensor.sensor = cast(PressureDriver, FakeSensor(one_metre_down_kpa))
 
     data = pressure_sensor.read_data()
 
@@ -98,9 +106,9 @@ def test_depth_is_measured_against_the_captured_surface_pressure(rov_state):
 
 
 def test_depth_reads_zero_at_the_captured_surface_pressure(rov_state):
-    pressure_sensor = PressureSensor(rov_state)
+    pressure_sensor = PressureSensor(rov_state, drivers=())
     pressure_sensor.surface_pressure_pa = 98_250.0
-    pressure_sensor.sensor = cast(Smp2000, FakeSensor(98.25))
+    pressure_sensor.sensor = cast(PressureDriver, FakeSensor(98.25))
 
     data = pressure_sensor.read_data()
 
@@ -109,8 +117,10 @@ def test_depth_reads_zero_at_the_captured_surface_pressure(rov_state):
 
 
 def test_read_data_reports_the_sensor_temperature(rov_state):
-    pressure_sensor = PressureSensor(rov_state)
-    pressure_sensor.sensor = cast(Smp2000, FakeSensor(101.325, temperature_c=12.5))
+    pressure_sensor = PressureSensor(rov_state, drivers=())
+    pressure_sensor.sensor = cast(
+        PressureDriver, FakeSensor(101.325, temperature_c=12.5)
+    )
 
     data = pressure_sensor.read_data()
 

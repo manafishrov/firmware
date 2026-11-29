@@ -49,16 +49,11 @@ NV_DECAY_RATE: Final = 0.001
 
 # IMU
 IMU_READ_FREQUENCY: Final = 60
-# Pressure sensor
-# The SMP2000's 0xB3 start command converts in ~41 ms measured on hardware, so
-# 20 Hz leaves ~9 ms of headroom per sample. At that rate its ~1.2 mm of depth
-# noise makes the raw depth derivative noisy (~33 mm/s); a 0.1 s time constant
-# filters that to ~16 mm/s while adding only ~0.1 s of lag, where the 0.03 s
-# used for the 15 Hz MS5837 would barely filter at all.
-PRESSURE_SENSOR_READ_FREQUENCY: Final = 20
+# Pressure sensor. The SMP2000 and MS5837 are both supported; whichever is
+# fitted is detected at startup, and each driver declares its own read rate and
+# depth derivative filter.
 PRESSURE_SENSOR_RECONNECT_INTERVAL_S: Final = 10.0
-DEPTH_DERIVATIVE_EMA_TAU: Final = 0.1
-# Calibrated span of the fitted SMP2000, per the vendor communication
+# Calibrated span of the SMP2000, per the vendor communication
 # instruction: the 24-bit bridge value maps the 0-1000 kPa range onto 15%-85%
 # of full scale. With the documented start commands this reads absolute
 # pressure directly, so no per-sensor offset is needed.
