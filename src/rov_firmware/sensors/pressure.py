@@ -12,10 +12,6 @@ from ..constants import (
     MBAR_PER_KILOPASCAL,
     PASCAL_PER_KILOPASCAL,
     PRESSURE_SENSOR_RECONNECT_INTERVAL_S,
-    SMP2000_PRESSURE_MAX_KPA,
-    SMP2000_PRESSURE_MIN_KPA,
-    SMP2000_SPAN_MAX_COUNTS,
-    SMP2000_SPAN_MIN_COUNTS,
     SURFACE_PRESSURE_CAPTURE_SAMPLES,
     SURFACE_PRESSURE_MAX_ABOVE_PA,
     SURFACE_PRESSURE_MAX_BELOW_PA,
@@ -28,8 +24,8 @@ from ..models.sensors import PressureData
 from ..rov_state import RovState
 from ..toast import ToastContent, toast_error
 from .ms5837_30ba import Ms5837
-from .pressure_driver import PressureDriver, measure_average, measure_slowest_cycle
-from .smp2000 import Smp2000, Smp2000Calibration
+from .pressure_driver import PressureDriver, measure_average
+from .smp2000 import Smp2000
 
 
 def create_pressure_drivers() -> tuple[PressureDriver, ...]:
@@ -41,15 +37,7 @@ def create_pressure_drivers() -> tuple[PressureDriver, ...]:
     Returns:
         The SMP2000 driver, then the MS5837 driver.
     """
-    smp2000 = Smp2000(
-        Smp2000Calibration(
-            pressure_min_kpa=SMP2000_PRESSURE_MIN_KPA,
-            pressure_max_kpa=SMP2000_PRESSURE_MAX_KPA,
-            span_min_counts=SMP2000_SPAN_MIN_COUNTS,
-            span_max_counts=SMP2000_SPAN_MAX_COUNTS,
-        )
-    )
-    return (smp2000, Ms5837())
+    return (Smp2000(), Ms5837())
 
 
 def open_pressure_driver(drivers: Sequence[PressureDriver]) -> PressureDriver:
@@ -148,7 +136,6 @@ class PressureSensor:
             )
             self.state.system_health.pressure_sensor_healthy = True
             log_info(f"{sensor.name} pressure sensor initialized successfully.")
-            await asyncio.to_thread(self._check_achievable_read_rate, sensor)
         except Exception as e:
             self.state.system_health.pressure_sensor_healthy = False
             log_error(
@@ -226,45 +213,21 @@ class PressureSensor:
         log_info(f"Surface pressure captured: {pressure_kpa:.3f} kPa.")
         return pressure_pa
 
-    def _check_achievable_read_rate(self, sensor: PressureDriver) -> None:
-        """Warn if the sensor cannot keep up with its read frequency.
-
-        A sensor slower than its interval makes the loop run late and the depth
-        derivative filter mistuned, which the depth hold D-term is sensitive to.
-
-        Args:
-            sensor: The initialized sensor to time.
-        """
-        try:
-            slowest = measure_slowest_cycle(sensor)
-        except Exception as e:
-            log_error(f"Could not time {sensor.name} measurements: {e}")
-            return
-        frequency = sensor.read_frequency
-        interval = 1.0 / frequency
-        log_info(
-            f"{sensor.name} slowest measurement took {slowest * 1000:.1f} ms "
-            f"({frequency} Hz needs {interval * 1000:.1f} ms)."
-        )
-        if slowest > interval:
-            log_warn(
-                f"{sensor.name} cannot sustain {frequency} Hz. Depth hold will "
-                "run slower than its depth derivative filter was tuned for."
-            )
-
     def _schedule_reconnect(self) -> None:
         self._next_reconnect_time = (
             time.monotonic() + PRESSURE_SENSOR_RECONNECT_INTERVAL_S
         )
 
-    def _reconnect_if_due(self) -> bool:
+    def _reconnect_if_due(self) -> PressureDriver | None:
         """Periodically try to bring a disconnected sensor back.
 
-        Returns whether the sensor is healthy again. Only the first failed
-        attempt of an outage is logged.
+        Only the first failed attempt of an outage is logged.
+
+        Returns:
+            The sensor if it is healthy again, otherwise None.
         """
         if time.monotonic() < self._next_reconnect_time:
-            return False
+            return None
         self._schedule_reconnect()
         try:
             sensor = self._open_sensor()
@@ -275,11 +238,11 @@ class PressureSensor:
                     f"{PRESSURE_SENSOR_RECONNECT_INTERVAL_S:.0f} s. Error: {e}"
                 )
                 self._reconnect_failure_logged = True
-            return False
+            return None
         self._reconnect_failure_logged = False
         self.state.system_health.pressure_sensor_healthy = True
         log_info(f"{sensor.name} pressure sensor reconnected.")
-        return True
+        return sensor
 
     def _update_fluid_density(self) -> None:
         """Update the fluid density used for the depth calculation from config."""
@@ -330,11 +293,7 @@ class PressureSensor:
         Returns:
             Whether a reading was published.
         """
-        try:
-            data = self.read_data()
-        except Exception as e:
-            log_error(f"Pressure sensor read_loop error: {e}")
-            return False
+        data = self.read_data()
         if data is None:
             return False
         now = time.perf_counter()
@@ -359,17 +318,11 @@ class PressureSensor:
         while True:
             if self.state.rov_config.fluid_type != self.current_fluid_type:
                 self._update_fluid_density()
-            if (
-                not self.state.system_health.pressure_sensor_healthy
-                and not self._reconnect_if_due()
-            ):
+            healthy = self.state.system_health.pressure_sensor_healthy
+            sensor = (self.sensor if healthy else None) or self._reconnect_if_due()
+            if sensor is None:
                 time.sleep(1)
                 next_tick = None
-                continue
-            sensor = self.sensor
-            if sensor is None:
-                # Health is only ever set once a sensor has opened.
-                self.state.system_health.pressure_sensor_healthy = False
                 continue
             # Each model has its own rate and filter, and a reconnect may find
             # a different one, so both follow whichever sensor is open now.

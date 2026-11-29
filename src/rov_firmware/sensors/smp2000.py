@@ -72,6 +72,18 @@ class Smp2000Calibration(NamedTuple):
     span_max_counts: int
 
 
+# The fitted part, per the vendor communication instruction: the 24-bit bridge
+# value maps the 0-1000 kPa range onto 15%-85% of full scale. With the start
+# command below this reads absolute pressure directly, so no per-sensor offset
+# is needed.
+FITTED_CALIBRATION: Final = Smp2000Calibration(
+    pressure_min_kpa=0.0,
+    pressure_max_kpa=1000.0,
+    span_min_counts=2516582,
+    span_max_counts=14260633,
+)
+
+
 class Smp2000Error(Exception):
     """Raised when the SMP2000 reports or triggers an unrecoverable condition."""
 
@@ -93,11 +105,6 @@ class Smp2000Frame(NamedTuple):
         """Whether the conversion behind this frame is still running."""
         return self.status == STATUS_STALE
 
-    @property
-    def fault(self) -> bool:
-        """Whether the sensor is reporting a diagnostic fault."""
-        return self.status == STATUS_DIAGNOSTIC_FAULT
-
 
 class Smp2000:
     """SMP2000 pressure sensor on an I2C bus."""
@@ -112,7 +119,7 @@ class Smp2000:
 
     def __init__(
         self,
-        calibration: Smp2000Calibration,
+        calibration: Smp2000Calibration = FITTED_CALIBRATION,
         bus_number: int = 1,
         address: int = SMP2000_I2C_ADDRESS,
     ):
@@ -137,18 +144,26 @@ class Smp2000:
         self.close()
         self._bus = SMBus(self.bus_number)
         try:
-            frame = self._measure_frame()
+            self._probe()
         except Exception:
             self.close()
             raise
-        if frame is None or not frame.valid:
-            self.close()
-            if frame is None:
-                message = "SMP2000 did not complete a conversion within the timeout"
-            elif frame.fault:
-                message = "SMP2000 reports a diagnostic fault"
-            else:
-                message = f"SMP2000 returned status {frame.status}, expected valid"
+
+    def _probe(self) -> None:
+        """Run one conversion and require a valid frame from it.
+
+        Raises:
+            Smp2000Error: If the conversion times out or the frame is not valid.
+        """
+        frame = self._measure_frame()
+        if frame is None:
+            message = "SMP2000 did not complete a conversion within the timeout"
+            raise Smp2000Error(message)
+        if not frame.valid:
+            message = (
+                f"SMP2000 returned status {frame.status}, not a valid conversion "
+                "(2 = command mode, 3 = diagnostic fault)"
+            )
             raise Smp2000Error(message)
 
     def close(self) -> None:

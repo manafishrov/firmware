@@ -7,24 +7,37 @@ from rov_firmware.constants import (
     DENSITY_FRESHWATER,
     GRAVITY,
     PASCAL_PER_KILOPASCAL,
-    SMP2000_PRESSURE_MAX_KPA,
-    SMP2000_PRESSURE_MIN_KPA,
-    SMP2000_SPAN_MAX_COUNTS,
-    SMP2000_SPAN_MIN_COUNTS,
     SURFACE_PRESSURE_CAPTURE_SAMPLES,
 )
 from rov_firmware.sensors.pressure import (
     create_pressure_drivers,
     open_pressure_driver,
 )
-from rov_firmware.sensors.pressure_driver import (
-    measure_average,
-    measure_slowest_cycle,
-)
+from rov_firmware.sensors.pressure_driver import PressureDriver, measure_average
 from rov_firmware.sensors.smp2000 import Smp2000
 
 
 READ_INTERVAL_SECONDS = 0.1
+TIMING_PROBE_SAMPLES = 5
+
+
+def slowest_cycle(sensor: PressureDriver) -> float:
+    """Time a few measurements, stopping at the first that fails.
+
+    Args:
+        sensor: The opened sensor to time.
+
+    Returns:
+        The slowest measurement observed, in seconds.
+    """
+    slowest = 0.0
+    for _ in range(TIMING_PROBE_SAMPLES):
+        started = time.perf_counter()
+        measurement = sensor.measure()
+        slowest = max(slowest, time.perf_counter() - started)
+        if measurement is None:
+            break
+    return slowest
 
 
 def main() -> None:
@@ -43,11 +56,16 @@ def main() -> None:
         frame = smp2000.read_frame()
         logger.info(f"Status field: {frame.status} (0 = valid, 1 = stale, 3 = fault)")
         logger.info(f"Raw pressure counts: {frame.pressure_counts}")
+        cal = smp2000.calibration
         logger.info(
-            f"Calibrated for {SMP2000_PRESSURE_MIN_KPA:.0f}-{SMP2000_PRESSURE_MAX_KPA:.0f} kPa "
-            f"across counts {SMP2000_SPAN_MIN_COUNTS}-{SMP2000_SPAN_MAX_COUNTS}"
+            f"Calibrated for {cal.pressure_min_kpa:.0f}-{cal.pressure_max_kpa:.0f} kPa "
+            f"across counts {cal.span_min_counts}-{cal.span_max_counts}"
         )
-    logger.info(f"Slowest cycle: {measure_slowest_cycle(sensor) * 1000:.1f} ms")
+    interval_ms = 1000 / sensor.read_frequency
+    logger.info(
+        f"Slowest cycle: {slowest_cycle(sensor) * 1000:.1f} ms "
+        f"(firmware allows {interval_ms:.1f} ms)"
+    )
 
     try:
         # Zero depth at the pressure where the tool starts, as the firmware does.

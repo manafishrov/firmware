@@ -6,11 +6,7 @@ fast it can be read and how much its depth derivative needs filtering at that
 rate. Depth, fluid density and health reporting stay with the caller.
 """
 
-import time
-from typing import Final, NamedTuple, Protocol
-
-
-TIMING_PROBE_SAMPLES: Final = 5
+from typing import NamedTuple, Protocol
 
 
 class PressureMeasurement(NamedTuple):
@@ -60,26 +56,3 @@ def measure_average(driver: PressureDriver, samples: int) -> float | None:
             return None
         total += measurement.pressure_kpa
     return total / samples
-
-
-def measure_slowest_cycle(
-    driver: PressureDriver, samples: int = TIMING_PROBE_SAMPLES
-) -> float:
-    """Time a few complete measurement cycles.
-
-    Args:
-        driver: The opened sensor to time.
-        samples: How many measurement cycles to time.
-
-    Returns:
-        The slowest cycle observed, in seconds. A cycle that fails ends the
-        probe, since it already shows the sensor cannot keep up.
-    """
-    slowest = 0.0
-    for _ in range(samples):
-        started = time.perf_counter()
-        measurement = driver.measure()
-        slowest = max(slowest, time.perf_counter() - started)
-        if measurement is None:
-            break
-    return slowest

@@ -53,14 +53,6 @@ IMU_READ_FREQUENCY: Final = 60
 # fitted is detected at startup, and each driver declares its own read rate and
 # depth derivative filter.
 PRESSURE_SENSOR_RECONNECT_INTERVAL_S: Final = 10.0
-# Calibrated span of the SMP2000, per the vendor communication
-# instruction: the 24-bit bridge value maps the 0-1000 kPa range onto 15%-85%
-# of full scale. With the documented start commands this reads absolute
-# pressure directly, so no per-sensor offset is needed.
-SMP2000_PRESSURE_MIN_KPA: Final = 0.0
-SMP2000_PRESSURE_MAX_KPA: Final = 1000.0
-SMP2000_SPAN_MIN_COUNTS: Final = 2516582
-SMP2000_SPAN_MAX_COUNTS: Final = 14260633
 # Depth is zero at the pressure captured when the sensor initializes, so weather
 # and any fixed error in the absolute reading cancel out. A capture outside the
 # band around standard atmospheric pressure is rejected in favour of the
