@@ -458,6 +458,9 @@ class RovConfig(CamelCaseModel):
     # The app's camera overlay layout for this ROV. The app owns its schema and
     # defaults, so it is stored as-is; None means the app's default layout.
     overlay: dict[str, Any] | None = None
+    # The app's 3D model colours and print materials for this ROV, stored as-is
+    # like the overlay; None means the app's default appearance.
+    model_appearance: dict[str, Any] | None = None
 
     @field_validator("ip_address", mode="after")
     @classmethod
@@ -588,6 +591,7 @@ class PartialRovConfig(CamelCaseModel):
     ip_address: str | None = None
     websocket_port: int | None = None
     overlay: dict[str, Any] | None = None
+    model_appearance: dict[str, Any] | None = None
 
     @field_validator("thruster_allocation", mode="before")
     @classmethod

@@ -165,6 +165,29 @@ def test_set_config_stores_overlay_verbatim_without_applying_hardware(
     rov_state.pico.apply_config.assert_not_awaited()
 
 
+def test_set_config_stores_model_appearance_verbatim_without_applying_hardware(
+    rov_state, monkeypatch
+):
+    apply_calls: list[None] = []
+    monkeypatch.setattr(
+        config_handlers, "_apply_camera", lambda: apply_calls.append(None)
+    )
+    appearance = {
+        "parts": {
+            "body": {"color": "#FFFFFF", "material": "pla"},
+            "propellers": {"color": "#0056B8", "material": "resin"},
+        }
+    }
+
+    payload = PartialRovConfig.model_validate({"modelAppearance": appearance})
+    asyncio.run(handle_set_config(rov_state, payload))
+
+    assert rov_state.rov_config.model_appearance == appearance
+    assert RovConfig.load().model_appearance == appearance
+    assert apply_calls == []
+    rov_state.pico.apply_config.assert_not_awaited()
+
+
 def test_apply_command_has_a_timeout(monkeypatch):
     calls: list[dict] = []
     warnings: list[str] = []

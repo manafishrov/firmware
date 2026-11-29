@@ -241,6 +241,7 @@ def test_rov_config_defaults_are_sensible():
     assert config.regulator.depth.kd == pytest.approx(0.5)
     # The app substitutes its own default layout.
     assert config.overlay is None
+    assert config.model_appearance is None
 
 
 _NULLSPACE_VECTORS = [
