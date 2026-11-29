@@ -21,6 +21,7 @@ class FakeSmp2000:
     def __init__(self):
         self.connected = True
         self.open_calls = 0
+        self.pressure_kpa = 106.325
 
     def open(self):
         self.open_calls += 1
@@ -30,7 +31,7 @@ class FakeSmp2000:
     def measure(self):
         if not self.connected:
             raise OSError(5, "Input/output error")
-        return Smp2000Measurement(pressure_kpa=106.325, temperature_c=18.0)
+        return Smp2000Measurement(pressure_kpa=self.pressure_kpa, temperature_c=18.0)
 
 
 def run_read_loop(sensor, rov_state, monkeypatch, script, stop_at):
@@ -107,3 +108,28 @@ def test_reconnect_does_not_rezero_the_surface_reference(rov_state, monkeypatch)
     run_read_loop(sensor, rov_state, monkeypatch, script, stop_at=30.0)
 
     assert sensor.surface_pressure_pa == pytest.approx(99_000.0)
+
+
+def test_depth_rate_restarts_from_zero_after_a_reconnect(rov_state, monkeypatch):
+    # A descent before the outage must not leak into the depth-hold D term once
+    # the sensor comes back with the ROV holding still.
+    smp2000 = FakeSmp2000()
+    sensor = PressureSensor(rov_state)
+    sensor.sensor = cast(Any, smp2000)
+    rov_state.system_health.pressure_sensor_healthy = True
+    rates_after_reconnect = []
+
+    def script(now):
+        smp2000.connected = not 1.0 <= now < 15.0
+        if now < 1.0:
+            smp2000.pressure_kpa = 106.325 + 5.0 * now
+        else:
+            smp2000.pressure_kpa = 120.0
+        if now >= 15.0 and rov_state.system_health.pressure_sensor_healthy:
+            rates_after_reconnect.append(rov_state.pressure.depth_change)
+
+    run_read_loop(sensor, rov_state, monkeypatch, script, stop_at=30.0)
+
+    assert rates_after_reconnect
+    assert rates_after_reconnect[-1] == pytest.approx(0.0)
+    assert all(rate == pytest.approx(0.0) for rate in rates_after_reconnect[1:])

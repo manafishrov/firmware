@@ -289,6 +289,7 @@ class PressureSensor:
                 self.state.system_health.pressure_sensor_healthy = False
                 failure_count = 0
                 previous_read_time = 0.0
+                filtered_depth_change = 0.0
                 self._schedule_reconnect()
                 log_error(
                     "Pressure sensor failed 3 times, disabling pressure sensor until "
