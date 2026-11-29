@@ -22,13 +22,15 @@ class Ms5837:
     def open(self) -> None:
         """Reset the sensor and reload its calibration PROM.
 
-        Reuses the library's I2C bus once it exists, so probing for a missing
-        sensor every reconnect interval does not leak bus handles.
+        Reuses the library's I2C bus once it is open, so probing for a missing
+        sensor every reconnect interval does not leak bus handles. The library
+        swallows a failed bus open and keeps no bus, so an instance without
+        one is replaced on the next attempt.
 
         Raises:
             OSError: If the sensor does not return valid calibration data.
         """
-        if self._sensor is None:
+        if self._sensor is None or self._sensor._bus is None:
             self._sensor = MS5837_30BA()
         if not self._sensor.init():
             message = "MS5837 did not respond with valid calibration data"

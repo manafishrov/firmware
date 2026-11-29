@@ -6,12 +6,15 @@ from rov_firmware.sensors.ms5837_30ba import Ms5837
 
 class FakeMs5837Library:
     instances = 0
+    bus_available = True
 
     def __init__(self):
         FakeMs5837Library.instances += 1
+        # Like the library, a bus that fails to open leaves no bus behind.
+        self._bus = object() if FakeMs5837Library.bus_available else None
 
     def init(self):
-        return True
+        return self._bus is not None
 
     def read(self):
         return True
@@ -27,6 +30,7 @@ class FakeMs5837Library:
 @pytest.fixture
 def library(monkeypatch):
     FakeMs5837Library.instances = 0
+    FakeMs5837Library.bus_available = True
     monkeypatch.setattr(ms5837_30ba, "MS5837_30BA", FakeMs5837Library)
     return FakeMs5837Library
 
@@ -57,6 +61,19 @@ def test_reopening_reuses_the_library_instance(library):
     sensor.open()
 
     assert library.instances == 1
+
+
+def test_a_bus_that_failed_to_open_is_retried(library):
+    sensor = Ms5837()
+    library.bus_available = False
+    with pytest.raises(OSError, match="MS5837"):
+        sensor.open()
+
+    library.bus_available = True
+    sensor.open()
+
+    assert library.instances == 2
+    assert sensor.measure() is not None
 
 
 def test_a_failed_read_is_no_measurement(library, monkeypatch):
