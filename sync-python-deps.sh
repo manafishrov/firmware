@@ -30,10 +30,6 @@ CUSTOM_VERSION_PACKAGES=(
 	"bmi270"
 )
 
-# No custom git packages at present; the loop below is a no-op until one is
-# added back. Format: "pyproject_name:flake_input:git_url".
-CUSTOM_GIT_PACKAGES=()
-
 echo "  python..."
 python_version=$(nix eval --raw --inputs-from . "nixpkgs#python313.version" 2>/dev/null)
 if [ -n "$python_version" ]; then
@@ -78,24 +74,6 @@ for pkg in "${CUSTOM_VERSION_PACKAGES[@]}"; do
 		sed -i -E "s/\"$pkg==[^\"]+\"/\"$pkg==$version\"/" pyproject.toml
 	else
 		echo "    WARNING: Could not find version for $pkg in $NIX_PKG_FILE"
-	fi
-done
-
-for entry in "${CUSTOM_GIT_PACKAGES[@]}"; do
-	pkg="${entry%%:*}"
-	input="${entry#*:}"
-	input="${input%%:*}"
-	url="${entry#*:}"
-	url="${url#*:}"
-
-	echo "  $pkg (custom git)..."
-	rev=$(nix flake metadata --json | jq -r ".locks.nodes.\"$input\".locked.rev")
-
-	if [ -n "$rev" ] && [ "$rev" != "null" ]; then
-		echo "    $rev"
-		sed -i -E "s|\"$pkg @ git\+${url}@[a-f0-9]+\"|\"$pkg @ git\+${url}@$rev\"|" pyproject.toml
-	else
-		echo "    WARNING: Could not find revision for $input in flake.lock"
 	fi
 done
 
