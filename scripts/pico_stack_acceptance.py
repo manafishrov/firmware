@@ -29,6 +29,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from rov_firmware import esc_recovery, pico_protocol as wire
+from rov_firmware.constants import PRESSURE_SENSOR_READ_FREQUENCY
 from rov_firmware.models.actions import DirectionVector
 from rov_firmware.models.config import PartialRovConfig, RovConfig
 from rov_firmware.pico_control import PicoControl
@@ -55,7 +56,10 @@ START_TIMEOUT = 15.0
 STEP_TIMEOUT = 5.0
 LEASE_WAIT = 0.35
 RATE_LIMITS = {
-    "pressure_hz": (13, 17),
+    "pressure_hz": (
+        PRESSURE_SENSOR_READ_FREQUENCY - 2,
+        PRESSURE_SENSOR_READ_FREQUENCY + 2,
+    ),
     "telemetry_hz": (55, 65),
     "control_write_hz": (55, 65),
 }
