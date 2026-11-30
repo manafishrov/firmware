@@ -17,7 +17,7 @@
     # nix manager bumps this string, gated by minimumReleaseAge in
     # .github/renovate.json so nixos-raspberrypi.cachix.org has time to
     # populate aarch64 substitutes before we move.
-    nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/1b9ac7d374d1cd5e6e09593f399979b7f99d454d";
+    nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/4a675b0cf703b66ba515138472cc6fef1e5fbca4";
     nixpkgs.follows = "nixos-raspberrypi/nixpkgs";
     impermanence = {
       url = "github:nix-community/impermanence";
