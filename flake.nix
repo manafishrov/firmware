@@ -48,7 +48,7 @@
       flake = false;
     };
     esc-firmware = {
-      url = "https://github.com/manafishrov/esc-firmware/releases/download/v2.21.1/AM32_SKYSTARS_AM60_V2_F421_2.21.1.bin";
+      url = "https://github.com/manafishrov/esc-firmware/releases/download/v2.22.0-rc.1/AM32_SKYSTARS_AM60_V2_F421_2.22.0.bin";
       flake = false;
     };
   };
