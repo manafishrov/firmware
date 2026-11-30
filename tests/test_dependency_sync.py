@@ -12,6 +12,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 BEGIN = "# BEGIN generated Nix Python sources"
+SENTINEL_VERSION = "9.8.7"
 
 
 @pytest.fixture
@@ -19,7 +20,14 @@ def sync_project(tmp_path: Path) -> Path:
     project = (ROOT / "pyproject.toml").read_text().split(BEGIN, 1)[0]
     (tmp_path / "pyproject.toml").write_text(project)
     (tmp_path / "nix").mkdir()
-    (tmp_path / "nix/firmware.nix").write_text((ROOT / "nix/firmware.nix").read_text())
+    # Pin a sentinel version so the test follows the real file format without
+    # breaking on every numpydantic bump.
+    firmware_nix = re.sub(
+        r'(pname = "numpydantic";\s+version = ")[^"]+',
+        rf"\g<1>{SENTINEL_VERSION}",
+        (ROOT / "nix/firmware.nix").read_text(),
+    )
+    (tmp_path / "nix/firmware.nix").write_text(firmware_nix)
     lock = {
         "nodes": {
             "numpydantic-src": {"locked": {"rev": "a" * 40}},
@@ -66,7 +74,7 @@ def test_sync_preserves_https_and_is_idempotent(sync_project: Path) -> None:
         project["tool"]["uv"]["extra-build-variables"]["numpydantic"][
             "PDM_BUILD_SCM_VERSION"
         ]
-        == "1.10.0"
+        == SENTINEL_VERSION
     )
     result = run_sync(sync_project)
     assert result.returncode == 0, result.stderr
