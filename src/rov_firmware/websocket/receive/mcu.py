@@ -251,7 +251,9 @@ async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-clo
         log_warn("Ignoring MCU flash request because another flash is already running.")
         return False
 
-    blocker = disruptive_motor_operation_blocker(state)
+    # ESC recovery runs through the Pico, so a Pico that needs firmware must
+    # stay flashable. The host recovery journal keeps output locked meanwhile.
+    blocker = disruptive_motor_operation_blocker(state, allow_esc_recovery=True)
     if blocker is not None:
         _report_flash_error(
             f"Firmware flash is blocked because {blocker}.",

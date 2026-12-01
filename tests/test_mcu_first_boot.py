@@ -54,3 +54,10 @@ def test_first_boot_flash_attempts_are_capped(rov_state, monkeypatch):
 
 def test_unplugged_pico_is_not_flashed(rov_state, monkeypatch):
     assert _missing_mcu(rov_state, monkeypatch, [], bootsel=False) == []
+
+
+def test_bootsel_pico_is_flashed_during_esc_recovery(rov_state, monkeypatch):
+    # ESC recovery needs a running Pico, so it must not block repairing one.
+    rov_state.esc_firmware_recovery_required = True
+
+    assert _missing_mcu(rov_state, monkeypatch, [True]) == [MCU_FIRST_BOOT_RETRY_LIMIT]
