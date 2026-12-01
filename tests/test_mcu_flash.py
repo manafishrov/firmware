@@ -231,3 +231,19 @@ def test_bootsel_detection_ignores_a_running_pico(tmp_path):
 
     _add_usb_device(tmp_path, "1-1.4", "2E8A", "0003")
     assert mcu.bootsel_mcu_attached(tmp_path)
+
+
+def test_mcu_flash_is_allowed_during_esc_recovery(rov_state, monkeypatch):
+    # ESC recovery runs through the Pico, so it must not block repairing it.
+    rov_state.esc_firmware_recovery_required = True
+    monkeypatch.setattr(mcu, "resolve_mcu_firmware", lambda _board: None)
+    errors: list[str] = []
+    monkeypatch.setattr(
+        mcu, "_report_flash_error", lambda message, **_kwargs: errors.append(message)
+    )
+
+    assert not asyncio.run(
+        mcu.flash_mcu_firmware(rov_state, McuBoard.PICO, show_toasts=False)
+    )
+    assert errors == ["Firmware flash failed: no firmware file found for pico"]
+    assert rov_state.esc_firmware_recovery_required

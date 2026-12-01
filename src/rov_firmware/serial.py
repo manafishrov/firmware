@@ -10,6 +10,7 @@ import serial
 from serial_asyncio_fast import connection_for_serial
 
 from .constants import (
+    ESC_RECOVERY_REQUIRED_REASON,
     MCU_FIRST_BOOT_FLASH_ATTEMPTS,
     MCU_FIRST_BOOT_RETRY_LIMIT,
     MCU_RUNTIME_CONFIG_STATE_APPLIED,
@@ -179,9 +180,6 @@ class SerialManager:
             flash_mcu_firmware,
         )
 
-        if self.state.esc_firmware_recovery_required:
-            log_warn("Skipping automatic MCU flash while ESC recovery is required.")
-            return
         # An unplugged Pico is missing too; only a board in BOOTSEL needs firmware.
         if not bootsel_mcu_attached():
             return
@@ -261,7 +259,7 @@ class SerialManager:
             self.state.system_status.thruster_control_ready = False
             self.state.system_status.thruster_protocol_state = "failed"
             self.state.system_status.thruster_protocol_error = (
-                "ESC firmware recovery is required before thruster control can resume."
+                ESC_RECOVERY_REQUIRED_REASON
             )
         elif self.state.mcu_flashing:
             self.state.system_status.thruster_control_ready = False
@@ -321,7 +319,7 @@ class SerialManager:
             self.state.system_status.thruster_protocol_state = "failed"
             errors = {
                 1: "The MCU rejected the change because the thrusters were active.",
-                2: "ESC firmware recovery is required before thruster control can resume.",
+                2: ESC_RECOVERY_REQUIRED_REASON,
                 3: "The MCU is still applying the previous thruster protocol change.",
             }
             self.state.system_status.thruster_protocol_error = errors.get(

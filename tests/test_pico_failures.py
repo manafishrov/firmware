@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from rov_firmware import pico_protocol as wire
+from rov_firmware.constants import ESC_RECOVERY_REQUIRED_REASON
 from rov_firmware.models.config import PartialRovConfig, RovConfig, ThrusterProtocol
 from rov_firmware.pico_control import PicoControl
 from rov_firmware.serial import SerialManager
@@ -336,3 +337,41 @@ def test_thruster_test_step_clears_pwm_dead_band(
     frame = wire.decode(write.call_args.args[0])
     assert frame.kind == wire.RAW_MOTORS
     assert struct.unpack("<8H", frame.payload) == (1000, 1000, command, *(1000,) * 5)
+
+
+def _run_send_loop_briefly(endpoint) -> None:
+    async def run():
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(endpoint.send_loop(), 0.05)
+
+    asyncio.run(run())
+
+
+def test_flash_in_progress_is_not_reported_as_missing_usb(endpoint, monkeypatch):
+    endpoint.state.mcu_flashing = True
+    ensure_connection = AsyncMock(return_value=False)
+    monkeypatch.setattr(endpoint.serial, "ensure_connection", ensure_connection)
+
+    _run_send_loop_briefly(endpoint)
+
+    assert not endpoint._ready
+    assert not endpoint.state.system_status.thruster_control_ready
+    assert endpoint.state.system_status.thruster_protocol_error is None
+    ensure_connection.assert_not_called()
+
+
+def test_esc_recovery_is_reported_as_the_thruster_blocker(endpoint, monkeypatch):
+    status = endpoint.state.system_status
+    endpoint.state.esc_firmware_recovery_required = True
+    status.thruster_protocol_state = "failed"
+    status.thruster_protocol_error = "Pico USB unavailable; output inhibited"
+    monkeypatch.setattr(
+        endpoint.serial, "ensure_connection", AsyncMock(return_value=True)
+    )
+
+    _run_send_loop_briefly(endpoint)
+
+    assert not endpoint._negotiated
+    assert not status.thruster_control_ready
+    assert status.thruster_protocol_state == "failed"
+    assert status.thruster_protocol_error == ESC_RECOVERY_REQUIRED_REASON

@@ -18,7 +18,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from . import pico_protocol as wire
-from .constants import THRUSTER_TEST_DURATION_SECONDS, THRUSTER_TEST_TOAST_ID
+from .constants import (
+    ESC_RECOVERY_REQUIRED_REASON,
+    THRUSTER_TEST_DURATION_SECONDS,
+    THRUSTER_TEST_TOAST_ID,
+)
 from .log import log_error, log_info
 from .models.config import RovConfig, ThrusterProtocol
 from .models.sensors import ImuData
@@ -112,6 +116,14 @@ class PicoControl:
         if reason != self._last_error:
             log_error(reason)
             self._last_error = reason
+
+    def _hold_output(self) -> None:
+        """Keep output closed until a fresh negotiation after maintenance."""
+        self._ready = False
+        self._negotiated = False
+        self.state.system_status.thruster_control_ready = False
+        if self.state.thrusters.test_thruster is not None:
+            self._end_test(ToastVariant.ERROR, "toasts_thruster_test_unavailable")
 
     def _invalidate_session(self, reason: str) -> None:
         """A safety latch requires a different HELLO, not retries in the failed epoch."""
@@ -784,24 +796,21 @@ class PicoControl:
         next_tick = time.monotonic()
         while True:
             try:
+                if self._maintenance or self.state.mcu_flashing:
+                    # The flasher owns the port; ensure_connection() would
+                    # report it as unavailable.
+                    self._hold_output()
+                    await asyncio.sleep(CONTROL_INTERVAL)
+                    continue
                 if not await self.serial.ensure_connection():
                     self._unavailable("Pico USB unavailable; output inhibited")
                     await asyncio.sleep(1)
                     continue
                 if self._generation != self.serial.connection_generation:
                     self._reset_connection()
-                if (
-                    self._maintenance
-                    or self.state.mcu_flashing
-                    or self.state.esc_firmware_recovery_required
-                ):
-                    self._ready = False
-                    self._negotiated = False
-                    self.state.system_status.thruster_control_ready = False
-                    if self.state.thrusters.test_thruster is not None:
-                        self._end_test(
-                            ToastVariant.ERROR, "toasts_thruster_test_unavailable"
-                        )
+                if self.state.esc_firmware_recovery_required:
+                    self._hold_output()
+                    self._unavailable(ESC_RECOVERY_REQUIRED_REASON)
                     await asyncio.sleep(CONTROL_INTERVAL)
                     continue
                 async with self._gate:
