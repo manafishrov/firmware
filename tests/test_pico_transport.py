@@ -237,6 +237,8 @@ def test_config_ack_precedes_persistence_canonical_and_confirmed_success(
     events = []
 
     class FakePico:
+        needs_settings_reconcile = False
+
         async def apply_config(self, _candidate):
             events.append("applied")
             assert rov_state.rov_config.regulator.pitch.kp == 6

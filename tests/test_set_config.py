@@ -350,3 +350,11 @@ def test_pico_setting_change_waits_for_esc_recovery(rov_state, monkeypatch):
     call = rejected.await_args
     assert call is not None
     assert "ESC firmware recovery" in call.args[2]
+
+
+def test_resending_pico_settings_reapplies_after_a_failed_apply(rov_state):
+    rov_state.pico.needs_settings_reconcile = True
+
+    asyncio.run(handle_set_config(rov_state, _power_payload(rov_state)))
+
+    rov_state.pico.apply_config.assert_awaited_once()

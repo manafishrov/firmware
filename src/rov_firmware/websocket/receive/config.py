@@ -411,10 +411,18 @@ async def _set_config(
     if blocker is not None:
         await _reject_config_mutation(state, mutation_id, blocker)
         return
-    # Only a changed Pico settings image is applied. Forms resend their whole
-    # section, so forcing an apply for any Pico field rejected unrelated edits,
-    # such as battery voltages, whenever the Pico was unavailable.
-    if not await _persist_candidate(state, candidate, mutation_id):
+    # Forms resend their whole section, so forcing an apply for any Pico field
+    # rejected unrelated edits, such as battery voltages, whenever the Pico was
+    # unavailable. Apply a changed image, or resend Pico settings to a session
+    # whose last apply failed or was never confirmed.
+    if not await _persist_candidate(
+        state,
+        candidate,
+        mutation_id,
+        force_pico=bool(payload.model_fields_set & _PICO_CONFIG_FIELDS)
+        and state.pico is not None
+        and state.pico.needs_settings_reconcile is True,
+    ):
         return
     log_info("Received, acknowledged and persisted config update.")
     connection_changed = _connection_changed(state.rov_config, previous_config)

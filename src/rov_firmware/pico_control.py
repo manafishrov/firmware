@@ -108,6 +108,15 @@ class PicoControl:
             and self.development_identity is not None
         )
 
+    @property
+    def needs_settings_reconcile(self) -> bool:
+        """Whether a negotiated Pico's applied settings are unknown or unconfirmed.
+
+        A failed or unconfirmed apply leaves the session negotiated but not
+        ready; resaving the same settings must then apply them again.
+        """
+        return self._negotiated and not self._ready and not self._maintenance
+
     def _unavailable(self, reason: str) -> None:
         self._ready = False
         self.state.system_status.thruster_control_ready = False
