@@ -304,3 +304,49 @@ def test_set_config_waits_for_application_ack_before_reboot_notice(
 
     assert info_calls == []
     assert rov_state.rov_config.ip_address == "10.10.10.10"
+
+
+def _power_payload(rov_state, **changes):
+    power = rov_state.rov_config.power.model_dump(mode="json", by_alias=True)
+    return PartialRovConfig.model_validate({"power": {**power, **changes}})
+
+
+def test_battery_voltage_edit_persists_while_pico_is_unavailable(rov_state):
+    rov_state.pico.apply_config.side_effect = ConnectionError(
+        "Pico control is not negotiated"
+    )
+    max_voltage = rov_state.rov_config.power.max_battery_voltage
+
+    asyncio.run(
+        handle_set_config(
+            rov_state, _power_payload(rov_state, maxBatteryVoltage=max_voltage - 0.5)
+        )
+    )
+
+    rov_state.pico.apply_config.assert_not_awaited()
+    assert rov_state.rov_config.power.max_battery_voltage == max_voltage - 0.5
+
+
+def test_resending_unchanged_pico_settings_does_not_apply_them_again(rov_state):
+    asyncio.run(handle_set_config(rov_state, _power_payload(rov_state)))
+
+    rov_state.pico.apply_config.assert_not_awaited()
+
+
+def test_pico_setting_change_waits_for_esc_recovery(rov_state, monkeypatch):
+    rejected = AsyncMock()
+    monkeypatch.setattr(config_handlers, "_reject_config_mutation", rejected)
+    rov_state.esc_firmware_recovery_required = True
+    limit = rov_state.rov_config.power.thrusters_limit
+
+    asyncio.run(
+        handle_set_config(
+            rov_state, _power_payload(rov_state, thrustersLimit=limit - 1), "m1"
+        )
+    )
+
+    rov_state.pico.apply_config.assert_not_awaited()
+    assert rov_state.rov_config.power.thrusters_limit == limit
+    call = rejected.await_args
+    assert call is not None
+    assert "ESC firmware recovery" in call.args[2]

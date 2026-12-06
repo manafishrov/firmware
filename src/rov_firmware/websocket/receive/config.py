@@ -241,7 +241,7 @@ async def reject_invalid_config_message(
 async def _reject_config_mutation(
     state: RovState, mutation_id: str | None, reason: str
 ) -> None:
-    log_warn(f"Rejected disruptive config mutation because {reason}.")
+    log_warn(f"Rejected config mutation because {reason}.")
     await get_message_queue().put(_config_message(state, mutation_id, reason))
     toast_warn(
         identifier=None,
@@ -337,6 +337,9 @@ async def _persist_candidate(
             else:
                 pico_changed = image != previous_image
         if pico_changed:
+            if state.esc_firmware_recovery_required:
+                msg = "ESC firmware recovery must finish first; flash the ESC firmware again"
+                raise RuntimeError(msg)
             if state.pico is None:
                 msg = "Pico control is unavailable"
                 raise ConnectionError(msg)
@@ -408,12 +411,10 @@ async def _set_config(
     if blocker is not None:
         await _reject_config_mutation(state, mutation_id, blocker)
         return
-    if not await _persist_candidate(
-        state,
-        candidate,
-        mutation_id,
-        force_pico=bool(payload.model_fields_set & _PICO_CONFIG_FIELDS),
-    ):
+    # Only a changed Pico settings image is applied. Forms resend their whole
+    # section, so forcing an apply for any Pico field rejected unrelated edits,
+    # such as battery voltages, whenever the Pico was unavailable.
+    if not await _persist_candidate(state, candidate, mutation_id):
         return
     log_info("Received, acknowledged and persisted config update.")
     connection_changed = _connection_changed(state.rov_config, previous_config)
