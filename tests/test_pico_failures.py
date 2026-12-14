@@ -375,3 +375,32 @@ def test_esc_recovery_is_reported_as_the_thruster_blocker(endpoint, monkeypatch)
     assert not status.thruster_control_ready
     assert status.thruster_protocol_state == "failed"
     assert status.thruster_protocol_error == ESC_RECOVERY_REQUIRED_REASON
+
+
+def test_missing_usb_does_not_alternate_protocol_state(endpoint, monkeypatch):
+    monkeypatch.setattr(endpoint.serial, "_find_mcu_port", AsyncMock(return_value=None))
+    _run_send_loop_briefly(endpoint)
+    status = endpoint.state.system_status
+    assert not status.thruster_control_ready
+    assert status.thruster_protocol_state == "disconnected"
+    assert not asyncio.run(endpoint.serial.ensure_connection())
+    assert status.thruster_protocol_state == "disconnected"
+
+
+def test_startup_settings_timeout_retries_with_a_fresh_session(endpoint, monkeypatch):
+    endpoint._negotiated = False
+
+    async def negotiate():
+        endpoint._negotiated = True
+
+    monkeypatch.setattr(
+        endpoint.serial, "ensure_connection", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(endpoint, "_negotiate", negotiate)
+    monkeypatch.setattr(endpoint, "_apply", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(endpoint, "_write", AsyncMock())
+    _run_send_loop_briefly(endpoint)
+    assert not endpoint._ready
+    assert not endpoint._negotiated
+    assert endpoint.session == 0
+    assert "timed out" in endpoint.state.system_status.thruster_protocol_error

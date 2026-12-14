@@ -800,7 +800,18 @@ class PicoControl:
             "development_identity": self.development_identity,
         }
 
-    async def send_loop(self) -> None:  # noqa: C901, PLR0912 - safety exits precede all stream writes
+    async def _handle_stream_failure(self, error: Exception) -> None:
+        if isinstance(error, TimeoutError):
+            self._invalidate_session("Pico control timed out; reconnecting")
+        else:
+            self._unavailable(f"Pico control unavailable: {error}")
+        self.state.system_health.imu_healthy = False
+        with contextlib.suppress(Exception):
+            await self.neutral()
+        if self.state.thrusters.test_thruster is not None:
+            self._end_test(ToastVariant.ERROR, "toasts_thruster_test_unavailable")
+
+    async def send_loop(self) -> None:  # noqa: C901 - safety exits precede all stream writes
         """Maintain a 60Hz smoothed source stream without catch-up bursts."""
         next_tick = time.monotonic()
         while True:
@@ -812,7 +823,9 @@ class PicoControl:
                     await asyncio.sleep(CONTROL_INTERVAL)
                     continue
                 if not await self.serial.ensure_connection():
-                    self._unavailable("Pico USB unavailable; output inhibited")
+                    # SerialManager already reports disconnected. Its reader
+                    # retries independently, so overriding it here causes flapping.
+                    self._hold_output()
                     await asyncio.sleep(1)
                     continue
                 if self._generation != self.serial.connection_generation:
@@ -845,12 +858,5 @@ class PicoControl:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                self._unavailable(f"Pico control unavailable: {error}")
-                self.state.system_health.imu_healthy = False
-                with contextlib.suppress(Exception):
-                    await self.neutral()
-                if self.state.thrusters.test_thruster is not None:
-                    self._end_test(
-                        ToastVariant.ERROR, "toasts_thruster_test_unavailable"
-                    )
+                await self._handle_stream_failure(error)
                 await asyncio.sleep(1)
