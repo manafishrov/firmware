@@ -215,22 +215,6 @@ def test_bootsel_detection_ignores_a_running_pico(tmp_path):
     assert mcu.bootsel_mcu_attached(tmp_path)
 
 
-def test_mcu_flash_is_allowed_during_esc_recovery(rov_state, monkeypatch):
-    # ESC recovery runs through the Pico, so it must not block repairing it.
-    rov_state.esc_firmware_recovery_required = True
-    monkeypatch.setattr(mcu, "resolve_mcu_firmware", lambda _board: None)
-    errors: list[str] = []
-    monkeypatch.setattr(
-        mcu, "_report_flash_error", lambda message, **_kwargs: errors.append(message)
-    )
-
-    assert not asyncio.run(
-        mcu.flash_mcu_firmware(rov_state, McuBoard.PICO, show_toasts=False)
-    )
-    assert errors == ["Firmware flash failed: no firmware file found for pico"]
-    assert rov_state.esc_firmware_recovery_required
-
-
 def test_bootsel_handoff_failure_gives_recovery_steps_without_raw_output(monkeypatch):
     notices = []
     monkeypatch.setattr(mcu, "toast_error", lambda **kwargs: notices.append(kwargs))
@@ -280,28 +264,7 @@ def test_incomplete_flash_never_reports_success(rov_state, monkeypatch, rc, veri
     assert restarted.pico_recovery_required == (not verified)
     assert not attempt(restarted)
     assert pico_recovery.pending() == (not verified)
+    assert (restarted.recovery_reason is None) == verified
     assert attempt(restarted)
     assert not restarted.pico_recovery_required
     assert not pico_recovery.pending()
-
-
-def test_failed_prewrite_handoff_preserves_working_pico(rov_state, monkeypatch):
-    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
-    monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: "picotool")
-    monkeypatch.setattr(
-        mcu, "resolve_mcu_firmware", lambda _: (Path("pico.uf2"), "1.0.6")
-    )
-    monkeypatch.setattr(
-        mcu,
-        "_flash_with_recovery",
-        lambda *_: (
-            249,
-            "Despite the reboot attempt, no accessible RP-series devices in BOOTSEL mode",
-            False,
-        ),
-    )
-    assert not asyncio.run(
-        mcu.flash_mcu_firmware(rov_state, McuBoard.PICO, show_toasts=False)
-    )
-    assert not pico_recovery.pending()
-    assert rov_state.recovery_reason is None

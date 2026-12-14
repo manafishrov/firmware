@@ -1,7 +1,6 @@
 import asyncio
 from pathlib import Path
 import subprocess
-from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -155,14 +154,14 @@ def test_cancelled_handler_keeps_flash_lock_until_worker_exits(
     rov_state, monkeypatch, tmp_path
 ):
 
-    started, release = Event(), Event()
+    started, release = asyncio.Event(), asyncio.Event()
 
-    def blocked(*_args):
+    async def blocked(_worker, *_args):
         started.set()
-        release.wait(3)
+        await release.wait()
         return 0, "OK", True
 
-    monkeypatch.setattr(mcu, "_flash_with_recovery", blocked)
+    monkeypatch.setattr(mcu.asyncio, "to_thread", blocked)
     monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
     monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: "picotool")
     monkeypatch.setattr(
@@ -174,7 +173,7 @@ def test_cancelled_handler_keeps_flash_lock_until_worker_exits(
             mcu.flash_mcu_firmware(rov_state, McuBoard.PICO, show_toasts=False)
         )
         try:
-            assert await asyncio.to_thread(started.wait, 2)
+            await started.wait()
             task.cancel()
             await asyncio.sleep(0)
             assert rov_state.mcu_flashing and rov_state.mcu_flash_lock.locked()

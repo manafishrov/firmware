@@ -944,28 +944,24 @@ def test_stalled_esc_write_and_abort_release_maintenance(rov_state, monkeypatch)
     rov_state.system_status.thruster_control_ready = True
 
     async def stalled_drain():
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0)
 
     writer = Mock(drain=stalled_drain)
     monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
     monkeypatch.setattr(manager, "get_writer", lambda: writer)
     monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
     monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
-    monkeypatch.setattr(esc_firmware, "_UPLOAD_ACK_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(esc_firmware, "_UPLOAD_ACK_TIMEOUT_S", 0)
     monkeypatch.setattr(
         esc_firmware,
         "_resolve_validated_image",
         lambda: (Path("esc-v2.20.0.bin"), "2.20.0", _valid_image()),
     )
 
-    async def run():
-        async with asyncio.timeout(0.25):
-            return await esc_firmware.flash_esc_firmware(
-                rov_state, manager, show_toasts=False
-            )
-
-    assert not asyncio.run(run())
-    assert "Timed out" in rov_state.esc_firmware_update.error
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert "Timed out writing" in rov_state.esc_firmware_update.error
     assert not rov_state.esc_firmware_update.active
     assert not rov_state.mcu_flashing
     assert not rov_state.mcu_flash_lock.locked()

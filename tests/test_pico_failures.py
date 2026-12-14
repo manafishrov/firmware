@@ -2,7 +2,7 @@
 
 import asyncio
 import struct
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -242,8 +242,7 @@ def test_unencodable_startup_is_neutral_and_corrective_config_applies(
             )
 
     async def run():
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(endpoint.send_loop(), 0.01)
+        await _send_one_tick(endpoint)
         assert not endpoint._ready
         assert packets and all(
             frame.kind == wire.RAW_MOTORS
@@ -339,12 +338,16 @@ def test_thruster_test_step_clears_pwm_dead_band(
     assert struct.unpack("<8H", frame.payload) == (1000, 1000, command, *(1000,) * 5)
 
 
-def _run_send_loop_briefly(endpoint) -> None:
-    async def run():
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(endpoint.send_loop(), 0.05)
-
-    asyncio.run(run())
+async def _send_one_tick(endpoint) -> None:
+    # End at the first control-loop sleep, after the write or safety decision.
+    with (
+        patch(
+            "rov_firmware.pico_control.asyncio.sleep",
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await endpoint.send_loop()
 
 
 def test_flash_in_progress_is_not_reported_as_missing_usb(endpoint, monkeypatch):
@@ -352,7 +355,7 @@ def test_flash_in_progress_is_not_reported_as_missing_usb(endpoint, monkeypatch)
     ensure_connection = AsyncMock(return_value=False)
     monkeypatch.setattr(endpoint.serial, "ensure_connection", ensure_connection)
 
-    _run_send_loop_briefly(endpoint)
+    asyncio.run(_send_one_tick(endpoint))
 
     assert not endpoint._ready
     assert not endpoint.state.system_status.thruster_control_ready
@@ -369,7 +372,7 @@ def test_esc_recovery_is_reported_as_the_thruster_blocker(endpoint, monkeypatch)
         endpoint.serial, "ensure_connection", AsyncMock(return_value=True)
     )
 
-    _run_send_loop_briefly(endpoint)
+    asyncio.run(_send_one_tick(endpoint))
 
     assert not endpoint._negotiated
     assert not status.thruster_control_ready
@@ -379,7 +382,7 @@ def test_esc_recovery_is_reported_as_the_thruster_blocker(endpoint, monkeypatch)
 
 def test_missing_usb_does_not_alternate_protocol_state(endpoint, monkeypatch):
     monkeypatch.setattr(endpoint.serial, "_find_mcu_port", AsyncMock(return_value=None))
-    _run_send_loop_briefly(endpoint)
+    asyncio.run(_send_one_tick(endpoint))
     status = endpoint.state.system_status
     assert not status.thruster_control_ready
     assert status.thruster_protocol_state == "disconnected"
@@ -399,7 +402,7 @@ def test_startup_settings_timeout_retries_with_a_fresh_session(endpoint, monkeyp
     monkeypatch.setattr(endpoint, "_negotiate", negotiate)
     monkeypatch.setattr(endpoint, "_apply", AsyncMock(side_effect=TimeoutError))
     monkeypatch.setattr(endpoint, "_write", AsyncMock())
-    _run_send_loop_briefly(endpoint)
+    asyncio.run(_send_one_tick(endpoint))
     assert not endpoint._ready
     assert not endpoint._negotiated
     assert endpoint.session == 0
@@ -412,7 +415,7 @@ def test_uncertain_pico_write_blocks_output_after_reconnect(endpoint, monkeypatc
     monkeypatch.setattr(
         endpoint.serial, "ensure_connection", AsyncMock(return_value=True)
     )
-    _run_send_loop_briefly(endpoint)
+    asyncio.run(_send_one_tick(endpoint))
     assert not endpoint._negotiated
     assert not endpoint.state.system_status.thruster_control_ready
     assert "BOOTSEL" in endpoint.state.system_status.thruster_protocol_error
