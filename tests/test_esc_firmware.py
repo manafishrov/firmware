@@ -208,7 +208,11 @@ def test_update_preserves_status_bytes_between_upload_and_flash():
         reader.feed_data(
             _status_packet(esc_firmware._Status.READY, len(image))
             + _status_packet(esc_firmware._Status.RECEIVED, len(image), sequence=1)
-            + _status_packet(esc_firmware._Status.COMPLETE, sequence=1)
+            + b"".join(
+                _status_packet(esc_firmware._Status.MOTOR_DONE, len(image), motor=i)
+                for i in range(8)
+            )
+            + _status_packet(esc_firmware._Status.COMPLETE, len(image), sequence=1)
         )
         reader.feed_eof()
         recording_writer = RecordingWriter()
@@ -1033,7 +1037,7 @@ def test_ten_percent_failure_allows_retry_but_keeps_partial_write_locked(
     assert not asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
     )
-    assert "skipped previously failed ESCs 2" in str(update.error)
+    assert "skipped expected ESCs 2" in str(update.error)
     assert recovery_journal_exists() and update.recovery_required
     assert asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
@@ -1084,3 +1088,39 @@ def test_unreadable_recovery_record_is_not_overwritten(rov_state, tmp_path):
     with pytest.raises(OSError, match="Invalid ESC slots"):
         esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0")
     assert journal.read_text() == '{"failedSlots":[8]}'
+
+
+@pytest.mark.parametrize("done_bytes", [None, 0, 2])
+def test_complete_requires_verified_bytes_for_every_present_esc(done_bytes):
+    statuses = b"".join(
+        _status_packet(esc_firmware._Status.MOTOR_SKIPPED, motor=i) for i in range(7)
+    )
+    if done_bytes is not None:
+        statuses += _status_packet(esc_firmware._Status.MOTOR_DONE, done_bytes, motor=7)
+    statuses += _status_packet(esc_firmware._Status.COMPLETE, 1)
+    with pytest.raises(esc_firmware.EscFirmwareUpdateError, match="verification"):
+        _run_committed_update(statuses)
+
+
+def test_disconnect_preserves_live_and_newly_programmed_slots(rov_state, monkeypatch):
+    manager = SerialManager(rov_state)
+    monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
+    monkeypatch.setattr(manager, "get_writer", Mock)
+    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
+    rov_state.device_info.esc_firmware_versions[6] = "2.22.0"
+
+    async def disconnect(_reader, _writer, _image, progress, *, on_commit_started):
+        on_commit_started()
+        assert esc_firmware.failed_esc_slots() == {6}
+        progress(10, 5)
+        raise ConnectionError
+
+    monkeypatch.setattr(esc_firmware, "_run_update", disconnect)
+    with pytest.raises(ConnectionError):
+        asyncio.run(
+            esc_firmware._perform_update(
+                rov_state, manager, (Path("esc.bin"), "2.22.0", b"x"), show_toasts=False
+            )
+        )
+    assert esc_firmware.failed_esc_slots() == {5, 6}
+    assert rov_state.esc_firmware_recovery_required

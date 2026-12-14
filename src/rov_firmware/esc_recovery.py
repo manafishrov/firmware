@@ -49,10 +49,13 @@ def failed_esc_slots() -> set[int]:
 
 
 def mark_recovery_required(
-    target_version: str | None, *, failed_slot: int | None = None
+    target_version: str | None,
+    *,
+    failed_slot: int | None = None,
+    expected: tuple[int, ...] = (),
 ) -> None:
     """Durably record that normal motor output must stay blocked."""
-    slots = failed_esc_slots()
+    slots = failed_esc_slots().union(expected)
     if failed_slot is not None:
         slots.add(failed_slot)
     path = _RECOVERY_JOURNAL_PATH

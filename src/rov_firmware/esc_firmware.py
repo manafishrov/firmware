@@ -242,7 +242,12 @@ def set_esc_firmware_recovery_required(
     state: RovState, target_version: str | None, *, failed_slot: int | None = None
 ) -> None:
     """Persist and expose the ESC bank's recovery-only state."""
-    mark_recovery_required(target_version, failed_slot=failed_slot)
+    expected = tuple(
+        index
+        for index, version in enumerate(state.device_info.esc_firmware_versions)
+        if version is not None
+    )
+    mark_recovery_required(target_version, failed_slot=failed_slot, expected=expected)
     state.esc_firmware_recovery_required = True
     state.esc_firmware_update.recovery_required = True
     state.system_status.thruster_control_ready = False
@@ -770,10 +775,26 @@ async def _flash_all_escs(
 ) -> frozenset[int]:
     """Program the bank and return the zero-based slots the Pico skipped."""
     skipped: set[int] = set()
+    verified: set[int] = set()
     while True:
         status_packet = await _read_status(reader, read_buffer)
         if status_packet[4] != transaction_id:
             continue
+        status, motor, error, value, _, _ = status_packet
+        if status in (_Status.MOTOR_SKIPPED, _Status.MOTOR_BEGIN, _Status.MOTOR_DONE):
+            if motor >= NUM_MOTORS or motor in verified or motor in skipped:
+                msg = "Conflicting ESC slot reports. Retry the update."
+                raise EscFirmwareUpdateError(msg)
+            if status == _Status.MOTOR_DONE and not error and value == image_size:
+                verified.add(motor)
+        if status == _Status.COMPLETE and (
+            error
+            or value != image_size
+            or not verified
+            or verified | skipped != set(range(NUM_MOTORS))
+        ):
+            msg = "Missing ESC verification reports. Retry the update."
+            raise EscFirmwareUpdateError(msg)
         if _handle_flash_status(status_packet, image_size, progress, skipped):
             return frozenset(skipped)
 
@@ -971,6 +992,16 @@ async def _perform_update(
         writer = serial_manager.get_writer()
         log_info(f"Flashing present ESCs with ESC firmware {version} from {path}")
 
+        # Live telemetry may be absent on a recovery boot. Persist each newly
+        # observed slot before accepting more progress, even if USB drops.
+        recorded: set[int] = set()
+
+        def record_progress(percent: int, motor: int | None) -> None:
+            if motor is not None and motor not in recorded:
+                set_esc_firmware_recovery_required(state, version, failed_slot=motor)
+                recorded.add(motor)
+            progress(percent, motor)
+
         def mark_commit_started() -> None:
             set_esc_firmware_recovery_required(state, version)
 
@@ -979,7 +1010,7 @@ async def _perform_update(
                 reader,
                 writer,
                 image,
-                progress,
+                record_progress,
                 on_commit_started=mark_commit_started,
                 recovery=True,
             )
@@ -988,13 +1019,14 @@ async def _perform_update(
                 reader,
                 writer,
                 image,
-                progress,
+                record_progress,
                 on_commit_started=mark_commit_started,
             )
-        if recovery and (missing := skipped.intersection(failed_esc_slots())):
+        if missing := skipped.intersection(failed_esc_slots()):
             msg = (
-                f"Recovery skipped previously failed ESCs {_format_escs(missing)}. "
-                "Reconnect them and retry."
+                f"Update skipped expected ESCs {_format_escs(missing)}. "
+                "Check their connections and retry. If still missing, wait until "
+                "flashing stops, then cycle separate ESC power with the Pico on."
             )
             raise EscFirmwareUpdateError(msg)
         # Force the normal serial reader to request and observe a fresh config
