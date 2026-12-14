@@ -94,13 +94,15 @@ def test_timeout_keeps_single_import_owned_and_discards_late_result(monkeypatch)
         return result
 
     monkeypatch.setattr(preparation, "load_script", slow_load)
-    monkeypatch.setattr(preparation, "IMPORT_TIMEOUT", 0.02)
     loader = ScriptPreparation()
 
     async def scenario():
         try:
-            with pytest.raises(TimeoutError, match="import exceeded"):
-                await loader.prepare(SOURCE)
+            # Only the intentionally blocked import gets the short deadline.
+            with monkeypatch.context() as timeout:
+                timeout.setattr(preparation, "IMPORT_TIMEOUT", 0.02)
+                with pytest.raises(TimeoutError, match="import exceeded"):
+                    await loader.prepare(SOURCE)
             with pytest.raises(RuntimeError, match="still running"):
                 await loader.prepare(SOURCE)
             release.set()
