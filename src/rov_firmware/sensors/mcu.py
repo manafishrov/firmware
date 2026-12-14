@@ -10,10 +10,6 @@ from ..constants import (
     ESC_FIRMWARE_USB_STATUS_PACKET_SIZE,
     ESC_FIRMWARE_USB_STATUS_START_BYTE,
     ESC_FIRMWARE_VERSION_MAX_LENGTH,
-    LOG_LEVEL_ERROR,
-    LOG_LEVEL_INFO,
-    LOG_LEVEL_WARN,
-    LOG_PACKET_HEADER_SIZE,
     LOG_PACKET_START_BYTE,
     MCU_AUTO_UPDATE_WINDOW_S,
     MCU_CURRENT_BOARD_IDS,
@@ -54,8 +50,8 @@ from ..esc_firmware import (
     set_esc_firmware_recovery_required,
 )
 from ..log import log_error, log_info, log_warn
+from ..mcu_log import consume_mcu_log
 from ..models.config import ThrusterProtocol
-from ..models.log import LogLevel, LogOrigin
 from ..rov_state import RovState
 from ..serial import SerialManager
 from ..version import is_valid_semver
@@ -97,19 +93,6 @@ def _esc_version_crc8(version: bytes) -> int:
         for _ in range(8):
             crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
     return crc
-
-
-_LOG_LEVEL_MAP: dict[int, LogLevel] = {
-    LOG_LEVEL_INFO: LogLevel.INFO,
-    LOG_LEVEL_WARN: LogLevel.WARN,
-    LOG_LEVEL_ERROR: LogLevel.ERROR,
-}
-
-_LOG_FN_MAP = {
-    LogLevel.INFO: log_info,
-    LogLevel.WARN: log_warn,
-    LogLevel.ERROR: log_error,
-}
 
 
 class McuSensor:
@@ -255,7 +238,7 @@ class McuSensor:
         if packet_type == MCU_TELEMETRY_START_BYTE:
             return self._try_consume_telemetry(read_buffer, start_idx)
         if packet_type == LOG_PACKET_START_BYTE:
-            return self._try_consume_log(read_buffer, start_idx)
+            return consume_mcu_log(read_buffer, start_idx)
         if packet_type == MCU_RUNTIME_CONFIG_STATUS_START_BYTE:
             return self._try_consume_runtime_config_status(read_buffer, start_idx)
         if packet_type == MCU_RELEASE_VERSION_START_BYTE:
@@ -349,20 +332,6 @@ class McuSensor:
             self._update_telemetry_batch(packet)
         else:
             self._record_invalid_packet(packet)
-        return end_idx
-
-    @staticmethod
-    def _try_consume_log(read_buffer: bytearray, start_idx: int) -> int | None:
-        header_end_idx = start_idx + LOG_PACKET_HEADER_SIZE
-        if len(read_buffer) < header_end_idx:
-            return None
-        msg_len = read_buffer[start_idx + 2]
-        end_idx = header_end_idx + msg_len + 1
-        if len(read_buffer) < end_idx:
-            return None
-        packet = memoryview(read_buffer)[start_idx:end_idx]
-        if McuSensor._validate_log_packet(packet):
-            McuSensor._handle_log_packet(packet)
         return end_idx
 
     def _try_consume_runtime_config_status(
@@ -526,18 +495,6 @@ class McuSensor:
         return calculated_checksum == packet[-1]
 
     @staticmethod
-    def _validate_log_packet(packet: bytes | bytearray | memoryview) -> bool:
-        if (
-            len(packet) < LOG_PACKET_HEADER_SIZE + 1
-            or packet[0] != LOG_PACKET_START_BYTE
-        ):
-            return False
-        calculated_checksum = 0
-        for b in packet[:-1]:
-            calculated_checksum ^= b
-        return calculated_checksum == packet[-1]
-
-    @staticmethod
     def _validate_runtime_config_status_packet(
         packet: bytes | bytearray | memoryview,
     ) -> bool:
@@ -605,16 +562,6 @@ class McuSensor:
             return
         self._warned_invalid_release_versions.add(key)
         log_warn(message)
-
-    @staticmethod
-    def _handle_log_packet(packet: bytes | bytearray | memoryview) -> None:
-        level_byte = packet[1]
-        msg_len = packet[2]
-        message = bytes(packet[3 : 3 + msg_len]).decode("utf-8", errors="replace")
-
-        level = _LOG_LEVEL_MAP.get(level_byte, LogLevel.INFO)
-        log_fn = _LOG_FN_MAP[level]
-        log_fn(message, origin=LogOrigin.MCU)
 
     def _handle_runtime_config_status_packet(
         self, packet: bytes | bytearray | memoryview

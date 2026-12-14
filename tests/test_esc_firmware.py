@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 import struct
 from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -14,6 +15,7 @@ from rov_firmware.constants import (
     ESC_FIRMWARE_USB_DATA_PAYLOAD_SIZE,
     ESC_FIRMWARE_USB_STATUS_PACKET_SIZE,
 )
+from rov_firmware.esc_recovery import recovery_journal_exists
 from rov_firmware.serial import SerialManager
 
 
@@ -258,7 +260,7 @@ def test_recovery_journal_failure_prevents_commit(rov_state, monkeypatch):
         async def drain(self):
             return None
 
-    def fail_journal(_target_version):
+    def fail_journal(_target_version, **_kwargs):
         msg = "journal unavailable"
         raise OSError(msg)
 
@@ -901,3 +903,184 @@ def test_live_version_confirmation_timeout_reports_only_flashed_escs(rov_state):
     assert rov_state.esc_firmware_update.error == (
         "Live firmware version was not reported by ESCs 7."
     )
+
+
+def test_rejected_flash_does_not_interrupt_normal_pico_control(rov_state, monkeypatch):
+    manager = SerialManager(rov_state)
+    writer = Mock(drain=AsyncMock())
+    monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "get_writer", lambda: writer)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    writer.write.assert_not_called()
+    assert "acknowledged" in rov_state.esc_firmware_update.error
+
+
+def test_repeat_flash_during_confirmation_preserves_pending_result(rov_state):
+    esc_firmware._finish_successful_update(
+        rov_state, "2.20.0", frozenset(range(3, 8)), show_toasts=False
+    )
+    update = rov_state.esc_firmware_update
+    update.target_version = "2.20.0"
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(
+            rov_state, SerialManager(rov_state), show_toasts=False
+        )
+    )
+    assert update.stage == "awaitingTelemetry"
+    rov_state.device_info.esc_firmware_versions[:3] = ["2.20.0"] * 3
+    esc_firmware.check_esc_firmware_confirmation(rov_state)
+    assert update.stage == "succeeded"
+
+
+def test_stalled_esc_write_and_abort_release_maintenance(rov_state, monkeypatch):
+    manager = SerialManager(rov_state)
+    manager.record_committed_protocol_config("dshot", rov_state.rov_config.dshot_speed)
+    rov_state.system_status.thruster_control_ready = True
+
+    async def stalled_drain():
+        await asyncio.sleep(0.5)
+
+    writer = Mock(drain=stalled_drain)
+    monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "get_writer", lambda: writer)
+    monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
+    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
+    monkeypatch.setattr(esc_firmware, "_UPLOAD_ACK_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(
+        esc_firmware,
+        "_resolve_validated_image",
+        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", _valid_image()),
+    )
+
+    async def run():
+        async with asyncio.timeout(0.25):
+            return await esc_firmware.flash_esc_firmware(
+                rov_state, manager, show_toasts=False
+            )
+
+    assert not asyncio.run(run())
+    assert "Timed out" in rov_state.esc_firmware_update.error
+    assert not rov_state.esc_firmware_update.active
+    assert not rov_state.mcu_flashing
+    assert not rov_state.mcu_flash_lock.locked()
+    assert not rov_state.esc_firmware_recovery_required
+
+
+def test_ten_percent_failure_allows_retry_but_keeps_partial_write_locked(
+    rov_state, monkeypatch
+):
+    manager = SerialManager(rov_state)
+    manager.record_committed_protocol_config("dshot", rov_state.rov_config.dshot_speed)
+    rov_state.system_status.thruster_control_ready = True
+    writer = Mock(drain=AsyncMock())
+    monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "get_writer", lambda: writer)
+    monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
+    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
+    monkeypatch.setattr(
+        esc_firmware,
+        "_resolve_validated_image",
+        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", _valid_image()),
+    )
+    outcomes = iter(
+        [
+            (esc_firmware._Error.BOOTLOADER_CONNECT, 0),
+            (esc_firmware._Error.PROGRAM, 1),
+            (esc_firmware._Error.BAD_SEQUENCE, 0),
+            frozenset({1, 3, 4, 5, 6, 7}),
+            frozenset(range(3, 8)),
+        ]
+    )
+
+    async def program(
+        _reader, _writer, _image, progress, *, on_commit_started, recovery=False
+    ):
+        assert recovery == recovery_journal_exists()
+        progress(10, None)
+        on_commit_started()
+        outcome = next(outcomes)
+        if isinstance(outcome, frozenset):
+            return outcome
+        error, required = outcome
+        esc_firmware._handle_flash_status(
+            (esc_firmware._Status.FAILED, 1, error, required, 1, 0),
+            ESC_FIRMWARE_IMAGE_SIZE,
+            progress,
+            set(),
+        )
+        raise AssertionError
+
+    monkeypatch.setattr(esc_firmware, "_run_update", program)
+    update = rov_state.esc_firmware_update
+    for locked in (False, True, True):
+        assert not asyncio.run(
+            esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+        )
+        assert (update.progress, update.stage, update.active) == (10, "failed", False)
+        assert "ESC 2" in update.error
+        assert recovery_journal_exists() == update.recovery_required == locked
+        assert not rov_state.mcu_flashing
+        assert not rov_state.system_status.thruster_control_ready
+        if not locked:
+            rov_state.system_status.thruster_control_ready = True
+
+    # A disconnected failed ESC must not be mistaken for an empty slot on
+    # the next recovery, even after losing the in-memory failure details.
+    update.current_esc = None
+    update.error = None
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert "skipped previously failed ESCs 2" in str(update.error)
+    assert recovery_journal_exists() and update.recovery_required
+    assert asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert not recovery_journal_exists()
+    assert not update.recovery_required
+    assert update.stage == "awaitingTelemetry"
+    rov_state.device_info.esc_firmware_versions[:3] = ["2.20.0"] * 3
+    esc_firmware.check_esc_firmware_confirmation(rov_state)
+    assert update.stage == "succeeded"
+
+
+def test_flash_preserves_split_pico_diagnostics_before_failure(monkeypatch):
+    warning = b"ESC 6 offset 3072 attempt 3/3: set_buffer replied 0x80, not ACK 0x30"
+    packet = bytearray([esc_firmware.LOG_PACKET_START_BYTE, 1, len(warning)])
+    packet.extend(warning)
+    packet.append(esc_firmware._checksum(packet))
+    failed = _status_packet(esc_firmware._Status.FAILED, 1, motor=5, error=9)
+    log = Mock()
+    monkeypatch.setattr("rov_firmware.mcu_log.log_warn", log)
+
+    async def read():
+        reader = asyncio.StreamReader()
+        reader.feed_data(packet[64:] + failed)
+        return await esc_firmware._read_status(reader, packet[:64])
+
+    assert asyncio.run(read())[:4] == (esc_firmware._Status.FAILED, 5, 9, 1)
+    log.assert_called_once_with(warning.decode(), origin="mcu")
+
+
+@pytest.mark.parametrize("length", [5, 255])
+def test_truncated_log_cannot_hide_an_esc_status(length):
+    buffer = bytearray([esc_firmware.LOG_PACKET_START_BYTE, 1, length])
+    buffer.extend(_status_packet(esc_firmware._Status.FAILED, 1, motor=5, error=9))
+    assert esc_firmware._find_status(buffer) == 3
+
+
+def test_failed_slots_survive_another_failure_and_a_pico_recovery_notice(rov_state):
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0", failed_slot=5)
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0", failed_slot=6)
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, None)
+    assert esc_firmware.failed_esc_slots() == {5, 6}
+
+
+def test_unreadable_recovery_record_is_not_overwritten(rov_state, tmp_path):
+    journal = tmp_path / "esc-firmware-update.json"
+    journal.write_text('{"failedSlots":[8]}')
+    with pytest.raises(OSError, match="Invalid ESC slots"):
+        esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0")
+    assert journal.read_text() == '{"failedSlots":[8]}'
