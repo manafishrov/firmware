@@ -103,3 +103,45 @@ def test_connect_starts_with_current_status_and_no_stale_replay(rov_state):
         await runtime.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_silent_connection_releases_operator_for_reconnect(rov_state, monkeypatch):
+    serve = websockets.serve
+
+    def loopback(handler, _host, _port, **options):
+        # Exercise the real timeout and cleanup path at accelerated intervals.
+        assert options["ping_interval"] == 2
+        assert options["ping_timeout"] == 6
+        assert options["close_timeout"] == 2
+        return serve(handler, "127.0.0.1", 0, **{k: v / 20 for k, v in options.items()})
+
+    monkeypatch.setattr(websockets, "serve", loopback)
+
+    async def scenario():
+        instance = WebsocketServer(rov_state, Mock())
+        await instance.initialize()
+        server = instance.server
+        assert server is not None
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        try:
+            async with websockets.connect(url, proxy=None) as silent:
+                await silent.recv()
+                silent.transport.pause_reading()
+                try:
+                    async with asyncio.timeout(3):
+                        while instance.client is not None:
+                            await asyncio.sleep(0.02)
+                    async with websockets.connect(url, proxy=None) as replacement:
+                        async with asyncio.timeout(2):
+                            while (
+                                json.loads(await replacement.recv())["type"] != "config"
+                            ):
+                                pass
+                finally:
+                    silent.transport.resume_reading()
+        finally:
+            server.close()
+            await instance.wait_closed()
+            await instance.capabilities.shutdown()
+
+    asyncio.run(scenario())

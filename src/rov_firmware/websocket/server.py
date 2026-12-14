@@ -151,6 +151,11 @@ class WebsocketServer:
             self.handler,
             self.state.rov_config.ip_address,
             self.state.rov_config.websocket_port,
+            # The old TCP connection can survive a cable pull and block the
+            # returning operator. Allow three missed two-second heartbeats.
+            ping_interval=2,
+            ping_timeout=6,
+            close_timeout=2,
         )
         websocket_state.main_event_loop = asyncio.get_running_loop()
         log_info(
