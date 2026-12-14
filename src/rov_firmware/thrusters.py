@@ -733,7 +733,7 @@ class Thrusters:
         self._last_info_attempt_time = now
 
     async def _ensure_config_sent(self, writer: StreamWriter) -> bool:
-        if self.state.esc_firmware_recovery_required:
+        if self.state.recovery_reason is not None:
             self.state.system_status.thruster_control_ready = False
             self._fail_thruster_test_unavailable()
             return False

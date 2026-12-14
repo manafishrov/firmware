@@ -6,9 +6,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from threading import Timer
 from typing import cast
 
-from ... import pico_bootsel
+from ... import pico_bootsel, pico_recovery
 from ...constants import FLASH_TOAST_ID
 from ...log import log_error, log_info, log_warn
 from ...models.config import McuBoard
@@ -55,13 +56,13 @@ def _raspberry_pi_product_ids(devices_path: Path) -> list[str]:
 
 def detect_connected_mcu_boards(
     devices_path: Path = _USB_DEVICES_PATH,
-) -> set[McuBoard]:
+) -> list[McuBoard]:
     """Identify attached Pico boards from their USB vendor/product IDs."""
-    return {
+    return [
         _USB_PRODUCT_BOARDS[product_id]
         for product_id in _raspberry_pi_product_ids(devices_path)
         if product_id in _USB_PRODUCT_BOARDS
-    }
+    ]
 
 
 def bootsel_mcu_attached(devices_path: Path = _USB_DEVICES_PATH) -> bool:
@@ -72,16 +73,13 @@ def bootsel_mcu_attached(devices_path: Path = _USB_DEVICES_PATH) -> bool:
     )
 
 
-def mcu_board_mismatch(board: McuBoard) -> McuBoard | None:
-    """Return the attached board when it cannot run firmware built for ``board``.
-
-    Detection that finds nothing, or finds several different boards, is
-    inconclusive and never blocks a flash.
-    """
+def _target_error(board: McuBoard) -> str | None:
     detected = detect_connected_mcu_boards()
-    if len(detected) != 1 or board in detected:
-        return None
-    return next(iter(detected))
+    if len(detected) != 1:
+        return "Connect exactly one Pico to the Pi and retry the Pico update."
+    if detected[0] != board:
+        return f"Select {detected[0].value} as the MCU board and flash again."
+    return None
 
 
 def mcu_versions_match(reported: str, bundled: str) -> bool:
@@ -133,7 +131,9 @@ def _report_flash_error(
                     "The Pico did not enter BOOTSEL mode. Hold BOOTSEL while "
                     "reconnecting its USB cable, then release the button and retry the Pico update."
                     if "no accessible RP-series devices in BOOTSEL mode" in message
-                    else None
+                    else message
+                    if "\n" not in message
+                    else pico_recovery.RECOVERY_REASON
                 ),
             ),
             action=None,
@@ -231,11 +231,6 @@ def _update_verification_status(
     return reached_100, succeeded
 
 
-def _flash_write_completed(return_code: int, verification_succeeded: bool) -> bool:
-    """Accept a verified write even if picotool failed only while executing it."""
-    return return_code == 0 or verification_succeeded
-
-
 def _load_firmware(
     picotool: str,
     firmware: Path,
@@ -251,7 +246,14 @@ def _load_firmware(
         text=True,
         errors="replace",
     )
-    return _process_flash_output(process, toast_identifier, show_toasts)
+    # Never leave a wedged USB command holding the maintenance lock forever.
+    timeout = Timer(90, process.kill)
+    timeout.start()
+    try:
+        with process:
+            return _process_flash_output(process, toast_identifier, show_toasts)
+    finally:
+        timeout.cancel()
 
 
 def _flash_with_recovery(
@@ -265,7 +267,8 @@ def _flash_with_recovery(
     result = _load_firmware(picotool, firmware, toast_identifier, show_toasts)
     rc, output, verified = result
     if (
-        _flash_write_completed(rc, verified)
+        rc == 0
+        or verified
         or pico is None
         or not pico_bootsel.failed_handoff(output, pico)
     ):
@@ -313,6 +316,31 @@ async def _run_flash(
         raise
 
 
+async def _guarded_flash(  # noqa: PLR0913 - keep the worker arguments explicit
+    state: RovState,
+    board: McuBoard,
+    picotool_path: str,
+    firmware: Path,
+    toast_identifier: str,
+    show_toasts: bool,
+) -> tuple[int, str, bool]:
+    was_pending = state.pico_recovery_required
+    pico_recovery.set_pending(True)
+    state.pico_recovery_required = True
+    rc, output, verified = await _run_flash(
+        board, picotool_path, firmware, toast_identifier, show_toasts
+    )
+
+    # Only a confirmed pre-write handoff failure can restore a
+    # previously working board without fresh read-back evidence.
+    if verified or (
+        not was_pending and rc != 0 and pico_bootsel.before_write_failure(output)
+    ):
+        pico_recovery.set_pending(False)
+        state.pico_recovery_required = False
+    return rc, output, verified
+
+
 async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-closed exit
     state: RovState,
     board: McuBoard,
@@ -337,7 +365,9 @@ async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-clo
 
     # ESC recovery runs through the Pico, so a Pico that needs firmware must
     # stay flashable. The host recovery journal keeps output locked meanwhile.
-    blocker = disruptive_motor_operation_blocker(state, allow_esc_recovery=True)
+    blocker = disruptive_motor_operation_blocker(
+        state, allow_esc_recovery=True, allow_pico_recovery=True
+    )
     if blocker is not None:
         _report_flash_error(
             f"Firmware flash is blocked because {blocker}.",
@@ -356,12 +386,9 @@ async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-clo
             )
             return False
         firmware_path, _firmware_version = resolved
-        attached_board = mcu_board_mismatch(board)
-        if attached_board is not None:
+        if reason := _target_error(board):
             _report_flash_error(
-                f"Firmware flash refused: {board.value} firmware cannot run on the "
-                f"attached {attached_board.value}. Select {attached_board.value} "
-                "as the MCU board and flash again.",
+                reason,
                 show_toasts=show_toasts,
                 toast_identifier=toast_identifier,
             )
@@ -381,17 +408,26 @@ async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-clo
             state.mcu_flashing = True
             state.system_status.thruster_control_ready = False
             state.thrusters.direction_vector = None
-            rc, output, verification_succeeded = await _run_flash(
-                board, picotool_path, firmware_path, toast_identifier, show_toasts
+            rc, output, verification_succeeded = await _guarded_flash(
+                state,
+                board,
+                picotool_path,
+                firmware_path,
+                toast_identifier,
+                show_toasts,
             )
-
-            if _flash_write_completed(rc, verification_succeeded):
+            if verification_succeeded:
                 if rc != 0:
                     log_warn(
                         f"picotool returned {rc} after verifying the flashed image; "
-                        "treating the write as successful because only the subsequent "
-                        "execute/reconnect step failed."
+                        "the execute/reconnect step failed."
                     )
+                    _report_flash_error(
+                        "Pico firmware verified but could not start. Reconnect the Pico and retry.",
+                        show_toasts=show_toasts,
+                        toast_identifier=toast_identifier,
+                    )
+                    return False
                 log_info("Firmware flash succeeded.")
                 if show_toasts:
                     toast_success(

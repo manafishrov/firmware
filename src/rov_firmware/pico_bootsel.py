@@ -72,7 +72,14 @@ def failed_handoff(output: str, pico: Pico) -> bool:
     """Match picotool's failed reset for this serial, before any load or verify."""
     return (
         f"Tracking device serial number {pico.serial} for reboot" in output.splitlines()
-        and "Despite the reboot attempt, no accessible RP-series devices in BOOTSEL mode"
+        and before_write_failure(output)
+    )
+
+
+def before_write_failure(output: str) -> bool:
+    """Identify an explicit failure to enter BOOTSEL before loading."""
+    return (
+        "Despite the reboot attempt, no accessible RP-series devices in BOOTSEL mode"
         in output
         and "Loading into Flash:" not in output
         and "Verifying Flash:" not in output

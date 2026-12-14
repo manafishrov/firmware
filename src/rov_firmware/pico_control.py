@@ -19,7 +19,6 @@ from scipy.spatial.transform import Rotation
 
 from . import pico_protocol as wire
 from .constants import (
-    ESC_RECOVERY_REQUIRED_REASON,
     THRUSTER_TEST_DURATION_SECONDS,
     THRUSTER_TEST_TOAST_ID,
 )
@@ -179,7 +178,7 @@ class PicoControl:
         if self._generation != self.serial.connection_generation:
             msg = "Pico connection changed during request"
             raise ConnectionError(msg)
-        if self.state.mcu_flashing:
+        if self.state.mcu_flashing or self.state.pico_recovery_required:
             msg = "Motor firmware operation owns USB"
             raise ConnectionError(msg)
         async with self.serial.write_lock:
@@ -599,7 +598,7 @@ class PicoControl:
         self.state.system_status.thruster_control_ready = (
             self._ready
             and not self.state.mcu_flashing
-            and not self.state.esc_firmware_recovery_required
+            and self.state.recovery_reason is None
         )
 
     def _imu(self, frame: wire.Frame) -> None:
@@ -830,9 +829,9 @@ class PicoControl:
                     continue
                 if self._generation != self.serial.connection_generation:
                     self._reset_connection()
-                if self.state.esc_firmware_recovery_required:
+                if reason := self.state.recovery_reason:
                     self._hold_output()
-                    self._unavailable(ESC_RECOVERY_REQUIRED_REASON)
+                    self._unavailable(reason)
                     await asyncio.sleep(CONTROL_INTERVAL)
                     continue
                 async with self._gate:

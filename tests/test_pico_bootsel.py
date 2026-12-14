@@ -136,6 +136,7 @@ def test_update_makes_at_most_one_targeted_retry_and_preserves_lockout(
     recovery = Mock(return_value=target)
     monkeypatch.setattr(mcu, "_load_firmware", load)
     monkeypatch.setattr(boot, "recover_bootsel", recovery)
+    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
     monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: "picotool")
     monkeypatch.setattr(mcu, "resolve_mcu_firmware", lambda _: (image, "1.0.6"))
     rov_state.esc_firmware_recovery_required = True
@@ -162,6 +163,7 @@ def test_cancelled_handler_keeps_flash_lock_until_worker_exits(
         return 0, "OK", True
 
     monkeypatch.setattr(mcu, "_flash_with_recovery", blocked)
+    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
     monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: "picotool")
     monkeypatch.setattr(
         mcu, "resolve_mcu_firmware", lambda _: (tmp_path / "pico.uf2", "1.0.6")

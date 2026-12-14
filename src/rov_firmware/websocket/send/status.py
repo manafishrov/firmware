@@ -2,6 +2,7 @@
 
 import time
 
+from ... import pico_recovery
 from ...constants import MCU_TELEMETRY_STALE_TIMEOUT_S
 from ...models.config import ThrusterProtocol
 from ...models.rov_status import RovStatus
@@ -17,7 +18,7 @@ def _current_draw(state: RovState) -> float | None:
         or state.rov_config.thruster_protocol != ThrusterProtocol.DSHOT
         or state.mcu_flashing
         or state.esc_firmware_update.active
-        or state.esc_firmware_recovery_required
+        or state.recovery_reason is not None
     ):
         return None
     telemetry = state.mcu_telemetry
@@ -68,7 +69,9 @@ def build_status_update(state: RovState) -> StatusUpdate:
         pi_undervoltage=is_pi_undervoltage_detected(),
         thruster_control_ready=state.system_status.thruster_control_ready,
         thruster_protocol_state=state.system_status.thruster_protocol_state,
-        thruster_protocol_error=state.system_status.thruster_protocol_error,
+        thruster_protocol_error=pico_recovery.RECOVERY_REASON
+        if state.pico_recovery_required and not state.mcu_flashing
+        else state.system_status.thruster_protocol_error,
         health=state.system_health,
         device_info=state.device_info,
         esc_firmware_update=state.esc_firmware_update,

@@ -404,3 +404,15 @@ def test_startup_settings_timeout_retries_with_a_fresh_session(endpoint, monkeyp
     assert not endpoint._negotiated
     assert endpoint.session == 0
     assert "timed out" in endpoint.state.system_status.thruster_protocol_error
+
+
+def test_uncertain_pico_write_blocks_output_after_reconnect(endpoint, monkeypatch):
+    endpoint.state.pico_recovery_required = True
+    endpoint.state.esc_firmware_recovery_required = True
+    monkeypatch.setattr(
+        endpoint.serial, "ensure_connection", AsyncMock(return_value=True)
+    )
+    _run_send_loop_briefly(endpoint)
+    assert not endpoint._negotiated
+    assert not endpoint.state.system_status.thruster_control_ready
+    assert "BOOTSEL" in endpoint.state.system_status.thruster_protocol_error
