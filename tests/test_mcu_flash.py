@@ -247,3 +247,17 @@ def test_mcu_flash_is_allowed_during_esc_recovery(rov_state, monkeypatch):
     )
     assert errors == ["Firmware flash failed: no firmware file found for pico"]
     assert rov_state.esc_firmware_recovery_required
+
+
+def test_bootsel_handoff_failure_gives_recovery_steps_without_raw_output(monkeypatch):
+    notices = []
+    monkeypatch.setattr(mcu, "toast_error", lambda **kwargs: notices.append(kwargs))
+    mcu._report_flash_error(
+        "Firmware flash failed (rc=249):\nTracking device serial number � for reboot\n"
+        "Despite the reboot attempt, no accessible RP-series devices in BOOTSEL mode were\n"
+        "found found with serial number �.",
+        show_toasts=True,
+    )
+    content = notices[0]["content"]
+    assert "BOOTSEL" in content.description
+    assert "serial number" not in content.description

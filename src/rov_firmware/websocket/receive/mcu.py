@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from typing import cast
 
+from ... import pico_bootsel
 from ...constants import FLASH_TOAST_ID
 from ...log import log_error, log_info, log_warn
 from ...models.config import McuBoard
@@ -128,6 +129,12 @@ def _report_flash_error(
                     if unexpected
                     else "toasts_flash_failed"
                 ),
+                description=(
+                    "The Pico did not enter BOOTSEL mode. Hold BOOTSEL while "
+                    "reconnecting its USB cable, then release the button and retry the Pico update."
+                    if "no accessible RP-series devices in BOOTSEL mode" in message
+                    else None
+                ),
             ),
             action=None,
         )
@@ -229,6 +236,83 @@ def _flash_write_completed(return_code: int, verification_succeeded: bool) -> bo
     return return_code == 0 or verification_succeeded
 
 
+def _load_firmware(
+    picotool: str,
+    firmware: Path,
+    toast_identifier: str,
+    show_toasts: bool,
+    *,
+    target: list[str] | None = None,
+) -> tuple[int, str, bool]:
+    process = subprocess.Popen(  # noqa: S603
+        [picotool, "load", *(target or ["-f"]), "-v", "-x", str(firmware)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    return _process_flash_output(process, toast_identifier, show_toasts)
+
+
+def _flash_with_recovery(
+    board: McuBoard,
+    picotool: str,
+    firmware: Path,
+    toast_identifier: str,
+    show_toasts: bool,
+) -> tuple[int, str, bool]:
+    pico = pico_bootsel.isolated_pico() if board == McuBoard.PICO else None
+    result = _load_firmware(picotool, firmware, toast_identifier, show_toasts)
+    rc, output, verified = result
+    if (
+        _flash_write_completed(rc, verified)
+        or pico is None
+        or not pico_bootsel.failed_handoff(output, pico)
+    ):
+        return result
+
+    log_warn(
+        "Pico did not enter BOOTSEL. Checking USB isolation for one recovery attempt."
+    )
+    try:
+        target = pico_bootsel.recover_bootsel(pico, picotool)
+    except (OSError, subprocess.SubprocessError) as error:
+        log_warn(f"Pico BOOTSEL recovery unavailable: {error}")
+        return result
+    if target is None:
+        return result
+    log_info("Verified Pico flash identity in BOOTSEL. Retrying the bundled image.")
+    return _load_firmware(
+        picotool, firmware, toast_identifier, show_toasts, target=target
+    )
+
+
+async def _run_flash(
+    board: McuBoard,
+    picotool: str,
+    firmware: Path,
+    toast_identifier: str,
+    show_toasts: bool,
+) -> tuple[int, str, bool]:
+    # A cancelled WebSocket handler cannot stop a hardware write in the worker.
+    # Keep motor output inhibited and the flash lock held until it returns.
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            _flash_with_recovery,
+            board,
+            picotool,
+            firmware,
+            toast_identifier,
+            show_toasts,
+        )
+    )
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await worker
+        raise
+
+
 async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-closed exit
     state: RovState,
     board: McuBoard,
@@ -297,21 +381,8 @@ async def flash_mcu_firmware(  # noqa: PLR0911 - each flash phase has a fail-clo
             state.mcu_flashing = True
             state.system_status.thruster_control_ready = False
             state.thrusters.direction_vector = None
-            process = subprocess.Popen(  # noqa: S603
-                [picotool_path, "load", "-f", "-v", "-x", str(firmware_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                # picotool echoes device strings, which are not always UTF-8.
-                errors="replace",
-            )
-            loop = asyncio.get_running_loop()
-            rc, output, verification_succeeded = await loop.run_in_executor(
-                None,
-                _process_flash_output,
-                process,
-                toast_identifier,
-                show_toasts,
+            rc, output, verification_succeeded = await _run_flash(
+                board, picotool_path, firmware_path, toast_identifier, show_toasts
             )
 
             if _flash_write_completed(rc, verification_succeeded):
