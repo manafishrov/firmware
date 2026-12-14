@@ -82,3 +82,24 @@ def test_real_websocket_catalog_and_correlated_errors(rov_state):
         await instance.capabilities.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_connect_starts_with_current_status_and_no_stale_replay(rov_state):
+    async def scenario():
+        instance = WebsocketServer(rov_state, Mock())
+        runtime = instance.capabilities
+        assert runtime.samples["rov.thrusterControlReady"].value is False
+        rov_state.system_status.thruster_control_ready = True
+        runtime.publish("rov.batteryPercentage", 0)
+        # Connect before the ordinary status sampling interval expires.
+        await runtime.connected()
+        initial = runtime.connection_catalog()
+        samples = {sample["id"]: sample["value"] for sample in initial["samples"]}
+        assert samples["rov.thrusterControlReady"] is True
+        assert not runtime.events
+        assert not runtime.catalog_changed
+        runtime.publish("rov.batteryPercentage", 76)
+        assert [event.value for event in runtime.events] == [76]
+        await runtime.shutdown()
+
+    asyncio.run(scenario())

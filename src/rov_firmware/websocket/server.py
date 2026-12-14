@@ -103,7 +103,7 @@ class WebsocketServer:
             )
             await self.capabilities.connected()
             await self.send_frame(
-                CapabilityCatalog(payload=self.capabilities.catalog())
+                CapabilityCatalog(payload=self.capabilities.connection_catalog())
             )
             telemetry_task = asyncio.create_task(self._send_capabilities_periodically())
 
