@@ -9,7 +9,7 @@ class RovStatus(CamelCaseModel):
 
     auto_stabilization: bool
     depth_hold: bool
-    battery_percentage: int
+    battery_percentage: int | None
     current_draw: float | None
     pi_undervoltage: bool
     thruster_control_ready: bool

@@ -59,7 +59,11 @@ def build_status_update(state: RovState) -> StatusUpdate:
     payload = RovStatus(
         auto_stabilization=state.system_status.auto_stabilization,
         depth_hold=state.system_status.depth_hold,
-        battery_percentage=int(state.system_status.battery_percentage),
+        # A stopped ESC telemetry stream has no voltage sample. Reserve 0%
+        # for a measured battery at or below its configured minimum.
+        battery_percentage=int(state.system_status.battery_percentage)
+        if voltages_v
+        else None,
         current_draw=current_draw,
         pi_undervoltage=is_pi_undervoltage_detected(),
         thruster_control_ready=state.system_status.thruster_control_ready,
