@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
+from .constants import NUM_MOTORS
+
 
 _RECOVERY_JOURNAL_PATH = (
     Path.home() / ".local" / "state" / "manafish" / "esc-firmware-update.json"
@@ -25,14 +27,44 @@ def _fsync_directory(path: Path) -> None:
         os.close(directory_fd)
 
 
-def mark_recovery_required(target_version: str | None) -> None:
+def failed_esc_slots() -> set[int]:
+    """Read known partial writes, using zero-based slots like the Pico."""
+    try:
+        journal = json.loads(_RECOVERY_JOURNAL_PATH.read_bytes())
+    except FileNotFoundError:
+        return set()
+    except ValueError as error:
+        msg = "Cannot read ESC recovery journal"
+        raise OSError(msg) from error
+    slots = journal.get("failedSlots", []) if isinstance(journal, dict) else None
+    msg = "Invalid ESC slots in recovery journal"
+    if not isinstance(slots, list):
+        raise OSError(msg)
+    result: set[int] = set()
+    for slot in slots:
+        if type(slot) is not int or not 0 <= slot < NUM_MOTORS:
+            raise OSError(msg)
+        result.add(slot)
+    return result
+
+
+def mark_recovery_required(
+    target_version: str | None,
+    *,
+    failed_slot: int | None = None,
+    expected: tuple[int, ...] = (),
+) -> None:
     """Durably record that normal motor output must stay blocked."""
+    slots = failed_esc_slots().union(expected)
+    if failed_slot is not None:
+        slots.add(failed_slot)
     path = _RECOVERY_JOURNAL_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "schemaVersion": 1,
         "phase": "commit",
         "targetVersion": target_version,
+        "failedSlots": sorted(slots),
     }
     file_descriptor, temporary_name = tempfile.mkstemp(
         dir=path.parent,

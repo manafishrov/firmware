@@ -542,7 +542,7 @@
     },
     {
       "id": "rov.batteryPercentage",
-      "value": 0,
+      "value": null,
       "sequence": 16,
       "timestamp": 0,
       "ageMs": 0

@@ -1,7 +1,11 @@
 import asyncio
 from pathlib import Path
 
+import pytest
+
+from rov_firmware import pico_recovery
 from rov_firmware.models.config import McuBoard
+from rov_firmware.rov_state import RovState
 from rov_firmware.websocket.receive import mcu
 
 
@@ -47,18 +51,6 @@ def test_stable_same_core_replaces_reported_prerelease():
 
 def test_legacy_rc_spelling_never_matches():
     assert not mcu.mcu_versions_match("1.0.3-rc1", "1.0.3-rc1")
-
-
-def test_verified_picotool_write_survives_execute_failure():
-    assert mcu._flash_write_completed(return_code=1, verification_succeeded=True)
-
-
-def test_successful_picotool_exit_does_not_need_fallback():
-    assert mcu._flash_write_completed(return_code=0, verification_succeeded=False)
-
-
-def test_unverified_picotool_write_remains_a_failure():
-    assert not mcu._flash_write_completed(return_code=1, verification_succeeded=False)
 
 
 def test_verification_requires_complete_progress_followed_by_ok():
@@ -126,11 +118,11 @@ def test_detects_boards_from_bootsel_and_running_usb_ids(tmp_path):
     _add_usb_device(tmp_path, "1-1.3", "2e8a", "0003")
     (tmp_path / "1-1.3-interface").mkdir()
 
-    assert mcu.detect_connected_mcu_boards(tmp_path) == {McuBoard.PICO}
+    assert mcu.detect_connected_mcu_boards(tmp_path) == [McuBoard.PICO]
 
     _add_usb_device(tmp_path, "1-1.4", "2E8A", "0009")
 
-    assert mcu.detect_connected_mcu_boards(tmp_path) == {
+    assert set(mcu.detect_connected_mcu_boards(tmp_path)) == {
         McuBoard.PICO,
         McuBoard.PICO2,
     }
@@ -139,26 +131,16 @@ def test_detects_boards_from_bootsel_and_running_usb_ids(tmp_path):
 def test_unknown_raspberry_pi_product_is_not_classified(tmp_path):
     _add_usb_device(tmp_path, "1-1.3", "2e8a", "1234")
 
-    assert mcu.detect_connected_mcu_boards(tmp_path) == set()
+    assert mcu.detect_connected_mcu_boards(tmp_path) == []
 
 
-def test_board_mismatch_reports_the_attached_board(monkeypatch):
-    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: {McuBoard.PICO})
-
-    assert mcu.mcu_board_mismatch(McuBoard.PICO2) == McuBoard.PICO
-    assert mcu.mcu_board_mismatch(McuBoard.PICO) is None
-
-
-def test_inconclusive_board_detection_does_not_block(monkeypatch):
-    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", set)
-    assert mcu.mcu_board_mismatch(McuBoard.PICO2) is None
-
-    monkeypatch.setattr(
-        mcu,
-        "detect_connected_mcu_boards",
-        lambda: {McuBoard.PICO, McuBoard.PICO2},
-    )
-    assert mcu.mcu_board_mismatch(McuBoard.PICO2) is None
+@pytest.mark.parametrize(
+    "boards",
+    [[], [McuBoard.PICO2], [McuBoard.PICO] * 2, [McuBoard.PICO, McuBoard.PICO2]],
+)
+def test_missing_ambiguous_or_wrong_target_is_refused(monkeypatch, boards):
+    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: boards)
+    assert mcu._target_error(McuBoard.PICO)
 
 
 def test_mcu_flash_refuses_firmware_for_a_different_board(
@@ -168,7 +150,7 @@ def test_mcu_flash_refuses_firmware_for_a_different_board(
     monkeypatch.setattr(
         mcu, "resolve_mcu_firmware", lambda _board: (firmware_path, "1.0.4")
     )
-    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: {McuBoard.PICO})
+    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
     monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: "picotool")
     popen_calls: list[tuple[object, ...]] = []
 
@@ -200,7 +182,7 @@ def test_mcu_flash_reports_picotool_failure_with_non_utf8_output(
     monkeypatch.setattr(
         mcu, "resolve_mcu_firmware", lambda _board: (firmware_path, "1.0.4")
     )
-    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: {McuBoard.PICO})
+    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
     monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: str(picotool))
     errors: list[tuple[str, bool]] = []
     monkeypatch.setattr(
@@ -233,17 +215,56 @@ def test_bootsel_detection_ignores_a_running_pico(tmp_path):
     assert mcu.bootsel_mcu_attached(tmp_path)
 
 
-def test_mcu_flash_is_allowed_during_esc_recovery(rov_state, monkeypatch):
-    # ESC recovery runs through the Pico, so it must not block repairing it.
-    rov_state.esc_firmware_recovery_required = True
-    monkeypatch.setattr(mcu, "resolve_mcu_firmware", lambda _board: None)
-    errors: list[str] = []
+def test_bootsel_handoff_failure_gives_recovery_steps_without_raw_output(monkeypatch):
+    notices = []
+    monkeypatch.setattr(mcu, "toast_error", lambda **kwargs: notices.append(kwargs))
+    mcu._report_flash_error(
+        "Firmware flash failed (rc=249):\nTracking device serial number � for reboot\n"
+        "Despite the reboot attempt, no accessible RP-series devices in BOOTSEL mode were\n"
+        "found found with serial number �.",
+        show_toasts=True,
+    )
+    content = notices[0]["content"]
+    assert "BOOTSEL" in content.description
+    assert "serial number" not in content.description
+
+
+@pytest.mark.parametrize("rc, verified", [(0, False), (1, False), (1, True)])
+def test_incomplete_flash_never_reports_success(rov_state, monkeypatch, rc, verified):
+    monkeypatch.setattr(mcu, "detect_connected_mcu_boards", lambda: [McuBoard.PICO])
+    monkeypatch.setattr(mcu, "_resolve_picotool_path", lambda: "picotool")
     monkeypatch.setattr(
-        mcu, "_report_flash_error", lambda message, **_kwargs: errors.append(message)
+        mcu, "resolve_mcu_firmware", lambda _: (Path("pico.uf2"), "1.0.6")
+    )
+    outcomes = iter(
+        [
+            (rc, "Loading into Flash: 100%", verified),
+            (
+                249,
+                "Despite the reboot attempt, no accessible RP-series devices in BOOTSEL mode",
+                False,
+            ),
+            (0, "OK", True),
+        ]
     )
 
-    assert not asyncio.run(
-        mcu.flash_mcu_firmware(rov_state, McuBoard.PICO, show_toasts=False)
-    )
-    assert errors == ["Firmware flash failed: no firmware file found for pico"]
-    assert rov_state.esc_firmware_recovery_required
+    def flash(*_args):
+        assert pico_recovery.pending()
+        return next(outcomes)
+
+    monkeypatch.setattr(mcu, "_flash_with_recovery", flash)
+
+    def attempt(state):
+        return asyncio.run(
+            mcu.flash_mcu_firmware(state, McuBoard.PICO, show_toasts=False)
+        )
+
+    assert not attempt(rov_state)
+    restarted = RovState()
+    assert restarted.pico_recovery_required == (not verified)
+    assert not attempt(restarted)
+    assert pico_recovery.pending() == (not verified)
+    assert (restarted.recovery_reason is None) == verified
+    assert attempt(restarted)
+    assert not restarted.pico_recovery_required
+    assert not pico_recovery.pending()

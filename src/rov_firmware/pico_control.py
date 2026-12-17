@@ -19,7 +19,6 @@ from scipy.spatial.transform import Rotation
 
 from . import pico_protocol as wire
 from .constants import (
-    ESC_RECOVERY_REQUIRED_REASON,
     THRUSTER_TEST_DURATION_SECONDS,
     THRUSTER_TEST_TOAST_ID,
 )
@@ -179,7 +178,7 @@ class PicoControl:
         if self._generation != self.serial.connection_generation:
             msg = "Pico connection changed during request"
             raise ConnectionError(msg)
-        if self.state.mcu_flashing:
+        if self.state.mcu_flashing or self.state.pico_recovery_required:
             msg = "Motor firmware operation owns USB"
             raise ConnectionError(msg)
         async with self.serial.write_lock:
@@ -599,7 +598,7 @@ class PicoControl:
         self.state.system_status.thruster_control_ready = (
             self._ready
             and not self.state.mcu_flashing
-            and not self.state.esc_firmware_recovery_required
+            and self.state.recovery_reason is None
         )
 
     def _imu(self, frame: wire.Frame) -> None:
@@ -800,7 +799,18 @@ class PicoControl:
             "development_identity": self.development_identity,
         }
 
-    async def send_loop(self) -> None:  # noqa: C901, PLR0912 - safety exits precede all stream writes
+    async def _handle_stream_failure(self, error: Exception) -> None:
+        if isinstance(error, TimeoutError):
+            self._invalidate_session("Pico control timed out; reconnecting")
+        else:
+            self._unavailable(f"Pico control unavailable: {error}")
+        self.state.system_health.imu_healthy = False
+        with contextlib.suppress(Exception):
+            await self.neutral()
+        if self.state.thrusters.test_thruster is not None:
+            self._end_test(ToastVariant.ERROR, "toasts_thruster_test_unavailable")
+
+    async def send_loop(self) -> None:  # noqa: C901 - safety exits precede all stream writes
         """Maintain a 60Hz smoothed source stream without catch-up bursts."""
         next_tick = time.monotonic()
         while True:
@@ -812,14 +822,16 @@ class PicoControl:
                     await asyncio.sleep(CONTROL_INTERVAL)
                     continue
                 if not await self.serial.ensure_connection():
-                    self._unavailable("Pico USB unavailable; output inhibited")
+                    # SerialManager already reports disconnected. Its reader
+                    # retries independently, so overriding it here causes flapping.
+                    self._hold_output()
                     await asyncio.sleep(1)
                     continue
                 if self._generation != self.serial.connection_generation:
                     self._reset_connection()
-                if self.state.esc_firmware_recovery_required:
+                if reason := self.state.recovery_reason:
                     self._hold_output()
-                    self._unavailable(ESC_RECOVERY_REQUIRED_REASON)
+                    self._unavailable(reason)
                     await asyncio.sleep(CONTROL_INTERVAL)
                     continue
                 async with self._gate:
@@ -845,12 +857,5 @@ class PicoControl:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                self._unavailable(f"Pico control unavailable: {error}")
-                self.state.system_health.imu_healthy = False
-                with contextlib.suppress(Exception):
-                    await self.neutral()
-                if self.state.thrusters.test_thruster is not None:
-                    self._end_test(
-                        ToastVariant.ERROR, "toasts_thruster_test_unavailable"
-                    )
+                await self._handle_stream_failure(error)
                 await asyncio.sleep(1)

@@ -52,6 +52,10 @@ def test_real_websocket_catalog_and_correlated_errors(rov_state):
                 assert frame["payload"]["requestId"] == "catalog"
                 assert frame["payload"]["ok"]
                 assert frame["payload"]["result"]["samples"]
+                async with websockets.connect(f"ws://127.0.0.1:{port}") as second:
+                    with pytest.raises(websockets.exceptions.ConnectionClosedError):
+                        await second.recv()
+                    assert second.close_code == 1008
                 # Older apps may still send removed auto-tuning messages.
                 for removed in (
                     "startRegulatorAutoTuning",
@@ -80,5 +84,26 @@ def test_real_websocket_catalog_and_correlated_errors(rov_state):
                 assert not frame["payload"]["ok"]
                 assert frame["payload"]["error"]["code"] == "invalid_request"
         await instance.capabilities.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_connect_starts_with_current_status_and_no_stale_replay(rov_state):
+    async def scenario():
+        instance = WebsocketServer(rov_state, Mock())
+        runtime = instance.capabilities
+        assert runtime.samples["rov.thrusterControlReady"].value is False
+        rov_state.system_status.thruster_control_ready = True
+        runtime.publish("rov.batteryPercentage", 0)
+        # Connect before the ordinary status sampling interval expires.
+        await runtime.connected()
+        initial = runtime.connection_catalog()
+        samples = {sample["id"]: sample["value"] for sample in initial["samples"]}
+        assert samples["rov.thrusterControlReady"] is True
+        assert not runtime.events
+        assert not runtime.catalog_changed
+        runtime.publish("rov.batteryPercentage", 76)
+        assert [event.value for event in runtime.events] == [76]
+        await runtime.shutdown()
 
     asyncio.run(scenario())
