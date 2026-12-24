@@ -26,8 +26,15 @@ in {
     # Hardware access for the firmware and custom actions: `spi` opens
     # /dev/spidev*, `dialout` opens USB-serial adapters (/dev/ttyUSB*, /dev/ttyACM*).
     extraGroups = ["wheel" "networkmanager" "video" "i2c" "gpio" "plugdev" "spi" "dialout"];
-    password = "manafish";
+    # No password: whoever reaches the ROV can already control it and run custom
+    # actions, so access is protected by the tether or the Wi-Fi password.
+    hashedPassword = "";
     home = homeDir;
+  };
+
+  security = {
+    pam.services.sshd.allowNullPassword = true;
+    sudo.wheelNeedsPassword = false;
   };
 
   environment.systemPackages = with pkgs; [

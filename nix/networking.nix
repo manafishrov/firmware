@@ -130,7 +130,10 @@ in {
     };
     openssh = {
       enable = true;
-      settings.PasswordAuthentication = true;
+      settings = {
+        PasswordAuthentication = true;
+        PermitEmptyPasswords = true;
+      };
     };
   };
 
