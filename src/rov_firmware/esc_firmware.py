@@ -95,6 +95,7 @@ class _Error(IntEnum):
     WRONG_TARGET = 8
     PROGRAM = 9
     VERIFY = 10
+    WRONG_BOARD = 11
 
 
 _ERROR_MESSAGES = {
@@ -108,6 +109,7 @@ _ERROR_MESSAGES = {
     _Error.WRONG_TARGET: "the connected ESC is not the supported F421/PB4 target",
     _Error.PROGRAM: "writing flash failed; the ESCs remain stopped for a safe retry",
     _Error.VERIFY: "flash verification failed; the ESCs remain stopped for a safe retry",
+    _Error.WRONG_BOARD: "it is not the board this firmware is for, or did not say which board it is",
 }
 
 

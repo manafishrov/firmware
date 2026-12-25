@@ -442,6 +442,19 @@ def test_flash_status_reports_monotonic_per_esc_progress():
     assert progress[2] == (100, 7)
 
 
+def test_wrong_board_failure_names_the_esc_and_needs_no_recovery():
+    with pytest.raises(esc_firmware._PostCommitFailureError) as failure:
+        esc_firmware._handle_flash_status(
+            (esc_firmware._Status.FAILED, 4, 11, 0, 1, 0),
+            ESC_FIRMWARE_IMAGE_SIZE,
+            None,
+            set(),
+        )
+
+    assert str(failure.value).startswith("ESC 5 failed because it is not the board")
+    assert not failure.value.recovery_required
+
+
 def test_flash_status_reports_friendly_one_based_failure():
     with pytest.raises(
         esc_firmware.EscFirmwareUpdateError,
