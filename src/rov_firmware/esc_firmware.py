@@ -249,6 +249,10 @@ def set_esc_firmware_recovery_required(
 ) -> None:
     """Persist and expose the ESC bank's recovery-only state."""
     mark_recovery_required(target_version, slots=slots)
+    _latch_recovery(state)
+
+
+def _latch_recovery(state: RovState) -> None:
     state.esc_firmware_recovery_required = True
     state.esc_firmware_update.recovery_required = True
     state.system_status.thruster_control_ready = False
@@ -809,15 +813,15 @@ def _scan_finished(packet: bytes, transaction_id: int) -> bool:
 async def _scan_escs(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
+    reports: dict[int, EscReport],
     *,
     transaction_id: int,
     recovery: bool,
-) -> list[EscReport]:
-    """Ask the Pico what every ESC is."""
+) -> None:
+    """Ask the Pico what every ESC is, and fill in each report as it arrives."""
     command = _Command.RECOVER_SCAN if recovery else _Command.SCAN
     await _write_packet(writer, _control_packet(command, transaction_id))
     buffer = bytearray()
-    reports: dict[int, EscReport] = {}
     while True:
         packet = _take_scan_packet(buffer)
         if packet is None:
@@ -838,7 +842,7 @@ async def _scan_escs(
             if len(reports) != NUM_MOTORS:
                 msg = "The Pico did not report every ESC. Try again"
                 raise EscFirmwareUpdateError(msg)
-            return [reports[slot] for slot in range(NUM_MOTORS)]
+            return
 
 
 def _start_update(state: RovState) -> None:
@@ -910,16 +914,60 @@ def _transaction_ids() -> Iterable[int]:
     return ((first + index) % 0xFF + 1 for index in count())
 
 
-def _record_interrupted(
-    state: RovState, reports: list[EscReport], version: str
-) -> None:
-    """Lock the thrusters if an ESC says that an earlier flash did not finish.
+async def _find_escs(
+    state: RovState,
+    streams: tuple[asyncio.StreamReader, asyncio.StreamWriter],
+    version: str,
+    *,
+    transaction_id: int,
+) -> list[EscReport]:
+    """Identify every ESC, and lock the thrusters if an earlier flash is unfinished.
 
-    This Pi may have no record of it, for example after a new SD card.
+    An ESC can say so even if this Pi has no record of it, for example after a new SD
+    card. That counts even if the rest of the scan fails or it cannot be recorded.
     """
-    slots = tuple(report.slot for report in reports if report.interrupted)
-    if not set(slots) <= failed_esc_slots():
-        set_esc_firmware_recovery_required(state, version, slots=slots)
+    reports: dict[int, EscReport] = {}
+    try:
+        await _scan_escs(
+            *streams,
+            reports,
+            transaction_id=transaction_id,
+            recovery=state.esc_firmware_recovery_required,
+        )
+    finally:
+        slots = _interrupted(reports.values())
+        if slots:
+            _latch_recovery(state)
+            try:
+                mark_recovery_required(version, slots=tuple(slots))
+            except OSError as error:
+                log_error(f"Could not update ESC recovery journal: {error}")
+    return [reports[slot] for slot in range(NUM_MOTORS)]
+
+
+def _interrupted(reports: Iterable[EscReport]) -> set[int]:
+    return {report.slot for report in reports if report.interrupted}
+
+
+def _settle_failed_job(
+    state: RovState,
+    failure: _PostCommitFailureError,
+    version: str,
+    unresolved: set[int],
+) -> None:
+    """Keep the lock for the ESCs that a failed job left, or may have left, unfinished."""
+    if failure.recovery_required:
+        # The Pico skips an ESC only before it writes anything, so a skipped one is as
+        # good as it was. The state of the others is unknown.
+        slots = failed_esc_slots() - (failure.skipped - unresolved)
+        if failure.failed_slot is not None:
+            slots.add(failure.failed_slot)
+        keep_recovery_required(version, slots)
+        _latch_recovery(state)
+    elif unresolved:
+        keep_recovery_required(version, unresolved)
+    else:
+        clear_esc_firmware_recovery_required(state)
 
 
 async def _perform_update(
@@ -935,13 +983,15 @@ async def _perform_update(
     async with _updater_access(state, serial_manager) as (reader, writer):
         transactions = iter(_transaction_ids())
         # The boards can have been replaced since the user looked at them.
-        reports = await _scan_escs(
-            reader, writer, transaction_id=next(transactions), recovery=recovery
+        reports = await _find_escs(
+            state,
+            (reader, writer),
+            bundle.version,
+            transaction_id=next(transactions),
         )
-        _record_interrupted(state, reports, bundle.version)
         scan = describe_scan(reports, bundle, chosen_esc_images())
         jobs = plan_jobs(selection or select_tested_boards(scan), scan, bundle)
-        unresolved = failed_esc_slots()
+        unresolved = failed_esc_slots() | _interrupted(reports)
         if missing := unresolved.difference(*(job.slots for job in jobs)):
             msg = (
                 f"ESCs {_format_escs(missing)} still need firmware from an earlier "
@@ -972,11 +1022,10 @@ async def _perform_update(
                     recovery=recovery,
                 )
             except _PostCommitFailureError as failure:
-                # The Pico skips an ESC only before it writes anything, so a skipped
-                # one is as good as it was. The state of the others is unknown.
-                healthy = failure.skipped - unresolved
-                if healthy:
-                    keep_recovery_required(bundle.version, failed_esc_slots() - healthy)
+                try:
+                    _settle_failed_job(state, failure, bundle.version, unresolved)
+                except OSError as error:
+                    log_error(f"Could not update ESC recovery journal: {error}")
                 raise
             done += weight
             # The Pico verified every ESC it did not skip, and skips only before it
@@ -1193,7 +1242,6 @@ async def flash_esc_firmware(
 
     update = state.esc_firmware_update
     async with state.mcu_flash_lock:
-        recovering = state.esc_firmware_recovery_required
         _start_update(state)
         bundle = None
         try:
@@ -1217,22 +1265,6 @@ async def flash_esc_firmware(
             await _abort_update(state, serial_manager)
             raise
         except (TimeoutError, OSError, RuntimeError) as error:
-            if isinstance(error, _PostCommitFailureError):
-                try:
-                    if error.recovery_required:
-                        set_esc_firmware_recovery_required(
-                            state,
-                            update.target_version,
-                            slots=()
-                            if error.failed_slot is None
-                            else (error.failed_slot,),
-                        )
-                    elif not recovering:
-                        # A pre-write failure on a retry says nothing about the
-                        # partial write that put the bank into recovery.
-                        clear_esc_firmware_recovery_required(state)
-                except OSError as journal_error:
-                    log_error(f"Could not update ESC recovery journal: {journal_error}")
             reason = (
                 str(error) or "Timed out waiting for the Pico to enter maintenance."
             )
@@ -1270,14 +1302,13 @@ async def scan_escs(
         bundle = None
         try:
             bundle = await _preflight_update(state, serial_manager)
-            async with _updater_access(state, serial_manager) as (reader, writer):
-                reports = await _scan_escs(
-                    reader,
-                    writer,
+            async with _updater_access(state, serial_manager) as streams:
+                reports = await _find_escs(
+                    state,
+                    streams,
+                    bundle.version,
                     transaction_id=next(iter(_transaction_ids())),
-                    recovery=state.esc_firmware_recovery_required,
                 )
-            _record_interrupted(state, reports, bundle.version)
             update.stage = EscFirmwareUpdateStage.IDLE
             return describe_scan(reports, bundle, chosen_esc_images())
         except (TimeoutError, OSError, RuntimeError) as error:

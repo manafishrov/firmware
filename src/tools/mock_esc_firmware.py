@@ -78,8 +78,13 @@ class MockEscFirmware:
             self.update.model_dump(by_alias=True, mode="json"),
         )
 
-    async def scan(self) -> dict[str, Any]:
+    async def scan(self) -> dict[str, Any] | None:
         """Pretend to look at the ESCs and return the escScan message."""
+        if (
+            self.active
+            or self.update.stage == EscFirmwareUpdateStage.AWAITING_TELEMETRY
+        ):
+            return None
         self.update = EscFirmwareUpdate(
             active=True, stage=EscFirmwareUpdateStage.PREFLIGHT
         )
@@ -105,7 +110,7 @@ class MockEscFirmware:
         self, send_message: MockMessageSender, selection: EscSelection | None = None
     ) -> bool:
         """Start one shared update, rejecting any overlapping request."""
-        if self.active:
+        if self.active or (selection is not None and not any(selection.images)):
             return False
         self._selection = selection
         self._task = asyncio.create_task(self._run(send_message))

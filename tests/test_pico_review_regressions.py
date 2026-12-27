@@ -62,7 +62,11 @@ def test_started_esc_update_always_releases_its_maintenance(
         AsyncMock(return_value=EscBundle("2.21.0", {})),
     )
     absent = [EscReport(slot, EscState.ABSENT) for slot in range(8)]
-    monkeypatch.setattr(esc_firmware, "_scan_escs", AsyncMock(return_value=absent))
+
+    async def scan(_reader, _writer, reports, **_kwargs):
+        reports.update((report.slot, report) for report in absent)
+
+    monkeypatch.setattr(esc_firmware, "_scan_escs", scan)
     monkeypatch.setattr(esc_firmware, "plan_jobs", Mock(return_value=[job]))
     monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
     monkeypatch.setattr(esc_firmware, "_abort_update", AsyncMock())

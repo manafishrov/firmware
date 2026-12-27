@@ -49,10 +49,17 @@ def test_mock_esc_flash_survives_initiating_client_disconnect():
     asyncio.run(run_test())
 
 
+async def scanned(mock):
+    _ = mock.status_payload()
+    message = await mock.scan()
+    assert message is not None
+    return message["payload"]
+
+
 def test_mock_board_that_is_not_detected_can_be_chosen():
     async def run_test():
         mock = MockEscFirmware(flash_duration_seconds=0.01)
-        scan = (await mock.scan())["payload"]
+        scan = await scanned(mock)
         assert [esc["image"] is None for esc in scan["escs"]] == [False] * 4 + [
             True
         ] * 4
@@ -65,7 +72,24 @@ def test_mock_board_that_is_not_detected_can_be_chosen():
         assert await mock.start(AsyncMock(), selection)
         while mock.active:
             await asyncio.sleep(0.01)
-        scan = (await mock.scan())["payload"]
+        scan = await scanned(mock)
         assert [esc["chosenByHand"] for esc in scan["escs"]] == [False] * 4 + [True] * 4
+
+    asyncio.run(run_test())
+
+
+def test_mock_refuses_what_the_rov_refuses():
+    async def run_test():
+        mock = MockEscFirmware(flash_duration_seconds=0.01)
+        nothing = EscSelection(images=[None] * 8, reported=[None] * 8)
+        assert not await mock.start(AsyncMock(), nothing)
+        assert await mock.start(AsyncMock())
+        assert await mock.scan() is None
+        while mock.active:
+            await asyncio.sleep(0.01)
+        assert mock.update.stage == "awaitingTelemetry"
+        assert await mock.scan() is None
+        _ = mock.status_payload()
+        assert await mock.scan() is not None
 
     asyncio.run(run_test())

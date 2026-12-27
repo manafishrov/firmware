@@ -63,11 +63,11 @@ def esc_bank(tmp_path, monkeypatch):
     """Provide a bundle and eight AM60 ESCs, without a Pico to talk to."""
     bank = Mock(bundle=_bundle(tmp_path), reports=_am60_bank())
     monkeypatch.setattr(esc_firmware, "load_esc_bundle", lambda: bank.bundle)
-    monkeypatch.setattr(
-        esc_firmware,
-        "_scan_escs",
-        AsyncMock(side_effect=lambda *_a, **_k: bank.reports),
-    )
+
+    async def scan(_reader, _writer, reports, **_kwargs):
+        reports.update((report.slot, report) for report in bank.reports)
+
+    monkeypatch.setattr(esc_firmware, "_scan_escs", scan)
     monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
     monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
     return bank
@@ -1117,6 +1117,62 @@ def test_interrupted_flash_locks_the_thrusters_even_without_a_record(
 
 
 @pytest.mark.usefixtures("esc_bank")
+@pytest.mark.parametrize("journal_works", [True, False])
+def test_failed_scan_still_locks_for_an_interrupted_esc(
+    rov_state, monkeypatch, journal_works
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+
+    async def scan(_reader, _writer, reports, **_kwargs):
+        reports[3] = dataclasses.replace(_am60_bank()[3], interrupted=True)
+        msg = "Timed out"
+        raise esc_firmware._PicoStatusTimeoutError(msg)
+
+    monkeypatch.setattr(esc_firmware, "_scan_escs", scan)
+    if not journal_works:
+        fail = Mock(side_effect=OSError("read-only file system"))
+        monkeypatch.setattr(esc_firmware, "mark_recovery_required", fail)
+    assert (
+        asyncio.run(esc_firmware.scan_escs(rov_state, manager, show_toasts=False))
+        is None
+    )
+    assert rov_state.esc_firmware_update.error == "Timed out"
+    assert rov_state.esc_firmware_recovery_required
+    assert rov_state.esc_firmware_update.recovery_required
+    assert esc_firmware.failed_esc_slots() == ({3} if journal_works else set())
+
+
+def test_refused_job_does_not_lock_escs_after_an_earlier_one_was_repaired(
+    rov_state, monkeypatch, esc_bank
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports[1] = EscReport(
+        1, EscState.DETECTED, EscEngine.AM32, 0x1F, board=F60[5:]
+    )
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, None, slots=(0,))
+
+    async def program(_reader, _writer, upload, _progress, *, on_commit_started, **_k):
+        on_commit_started()
+        if upload.slots == (1,):
+            msg = "ESC 2 was refused"
+            raise esc_firmware._PostCommitFailureError(msg, recovery_required=False)
+        return frozenset()
+
+    monkeypatch.setattr(esc_firmware, "_run_update", program)
+    selection = EscSelection(
+        images=[AM60, F60] + [None] * 6,
+        reported=[AM60[5:], F60[5:]] + [AM60[5:]] * 6,
+    )
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(
+            rov_state, manager, selection, show_toasts=False
+        )
+    )
+    assert not recovery_journal_exists()
+    assert not rov_state.esc_firmware_recovery_required
+
+
+@pytest.mark.usefixtures("esc_bank")
 def test_failure_does_not_lock_an_esc_that_was_skipped(rov_state, monkeypatch):
     manager = _connected_manager(rov_state, monkeypatch)
 
@@ -1211,9 +1267,11 @@ def _scan(*packets: bytes) -> list[EscReport]:
             reader.feed_data(data[index : index + 7])
         reader.feed_eof()
         writer = cast(asyncio.StreamWriter, Mock(drain=AsyncMock()))
-        return await esc_firmware._scan_escs(
-            reader, writer, transaction_id=1, recovery=False
+        reports: dict[int, EscReport] = {}
+        await esc_firmware._scan_escs(
+            reader, writer, reports, transaction_id=1, recovery=False
         )
+        return [reports[slot] for slot in range(8)]
 
     return asyncio.run(run())
 

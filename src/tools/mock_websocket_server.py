@@ -682,16 +682,18 @@ async def _handle_client(websocket: ServerConnection) -> None:  # noqa: C901,PLR
                     if not mcu_flash_active:
                         started = await MOCK_ESC_FIRMWARE.start(
                             send_mock_message,
-                            None
-                            if payload is None
-                            else EscSelection.model_validate(payload),
+                            EscSelection.model_validate(payload)
+                            if msg_type == "flashEscs"
+                            else None,
                         )
                     if not started:
                         await reject_concurrent_firmware_flash(
                             ESC_FLASH_TOAST_ID, "toasts_esc_flash_failed"
                         )
                 elif msg_type == "scanEscs":
-                    await websocket.send(json.dumps(await MOCK_ESC_FIRMWARE.scan()))
+                    scan = await MOCK_ESC_FIRMWARE.scan()
+                    if scan is not None:
+                        await websocket.send(json.dumps(scan))
                 elif msg_type == "startThrusterTest":
                     await start_thruster_test(cast(int, payload))
                 elif msg_type == "cancelThrusterTest":
