@@ -1,5 +1,7 @@
 import asyncio
+from unittest.mock import AsyncMock
 
+from rov_firmware.models.esc import EscScan, EscSelection
 from rov_firmware.serial import SerialManager
 from rov_firmware.websocket import handler
 from rov_firmware.websocket.message import FlashEscFirmware
@@ -10,20 +12,42 @@ def test_flash_esc_firmware_message_round_trips():
     message = websocket_message_adapter.validate_python({"type": "flashEscFirmware"})
 
     assert isinstance(message, FlashEscFirmware)
-    assert message.model_dump(by_alias=True) == {"type": "flashEscFirmware"}
+    assert message.payload is None
 
 
 def test_flash_esc_firmware_message_runs_verified_updater(rov_state, monkeypatch):
     serial_manager = SerialManager(rov_state)
     calls = []
 
-    async def fake_flash(state, manager, *, show_toasts):
-        calls.append((state, manager, show_toasts))
+    async def fake_flash(state, manager, selection, *, show_toasts):
+        calls.append((state, manager, selection, show_toasts))
         return True
 
     monkeypatch.setattr(handler, "flash_esc_firmware", fake_flash)
-    message = websocket_message_adapter.validate_python({"type": "flashEscFirmware"})
+    images = ["am32/BOARD"] + [None] * 7
+    payload = {"images": images, "chosenByHand": [1]}
+    message = websocket_message_adapter.validate_python(
+        {"type": "flashEscFirmware", "payload": payload}
+    )
 
     asyncio.run(handler.handle_message(rov_state, serial_manager, message))
 
-    assert calls == [(rov_state, serial_manager, True)]
+    selection = EscSelection(images=images, chosen_by_hand=[1])
+    assert calls == [(rov_state, serial_manager, selection, True)]
+
+
+def test_scan_escs_message_is_answered_only_when_it_succeeds(rov_state, monkeypatch):
+    queue = asyncio.Queue()
+    monkeypatch.setattr(handler, "get_message_queue", lambda: queue)
+    message = websocket_message_adapter.validate_python({"type": "scanEscs"})
+    scan = EscScan(version="3.0.0", escs=[], images=[])
+    for result in (None, scan):
+        monkeypatch.setattr(handler, "scan_escs", AsyncMock(return_value=result))
+        asyncio.run(
+            handler.handle_message(rov_state, SerialManager(rov_state), message)
+        )
+    assert queue.get_nowait().model_dump(by_alias=True) == {
+        "type": "escScan",
+        "payload": {"version": "3.0.0", "escs": [], "images": []},
+    }
+    assert queue.empty()

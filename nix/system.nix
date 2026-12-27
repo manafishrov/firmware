@@ -8,6 +8,11 @@
   username = "pi";
   homeDir = "/home/${username}";
   firmwareSource = ./..;
+  escFirmwareBundle = import ./esc-firmware.nix {
+    inherit pkgs;
+    image = inputs.esc-firmware;
+    version = escFirmwareVersion;
+  };
 in {
   # The SD image uses ext4 and vfat. The base profile's unused ZFS support
   # can force a full kernel rebuild when its module is missing from caches.
@@ -83,12 +88,9 @@ in {
       done
 
       mkdir -p "$ESC_FIRMWARE_DIR"
-      ESC_FIRMWARE_TARGET="$ESC_FIRMWARE_DIR/esc-${escFirmwareVersion}.bin"
-      find "$ESC_FIRMWARE_DIR" -maxdepth 1 -type f \( -name "esc-v*.hex" -o -name "esc-v*.bin" \) ! -name "$(basename "$ESC_FIRMWARE_TARGET")" -delete
-      if [ ! -f "$ESC_FIRMWARE_TARGET" ]; then
-        cp ${inputs.esc-firmware} "$ESC_FIRMWARE_TARGET"
-        chmod u+w "$ESC_FIRMWARE_TARGET"
-      fi
+      # Single images from before the ROV used bundles.
+      find "$ESC_FIRMWARE_DIR" -maxdepth 1 -type f \( -name "esc-v*.hex" -o -name "esc-v*.bin" \) -delete
+      ln -sfn ${escFirmwareBundle} "$ESC_FIRMWARE_DIR/bundle"
     '';
   };
 }

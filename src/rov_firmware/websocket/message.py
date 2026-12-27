@@ -17,6 +17,7 @@ from ..models.config import (
     RovConfig,
     ThrusterTest,
 )
+from ..models.esc import EscScan, EscSelection
 from ..models.log import LogEntry
 from ..models.rov_status import RovStatus
 from ..models.rov_telemetry import RovTelemetry
@@ -124,9 +125,23 @@ class FlashMcuFirmware(CamelCaseModel):
 
 
 class FlashEscFirmware(CamelCaseModel):
-    """WebSocket message for flashing all ESCs."""
+    """WebSocket message for flashing ESCs. Older apps send no selection."""
 
     type: Literal[MessageType.FLASH_ESC_FIRMWARE] = MessageType.FLASH_ESC_FIRMWARE
+    payload: EscSelection | None = None
+
+
+class ScanEscs(CamelCaseModel):
+    """WebSocket message for finding out which board every ESC is."""
+
+    type: Literal[MessageType.SCAN_ESCS] = MessageType.SCAN_ESCS
+
+
+class EscScanResult(CamelCaseModel):
+    """WebSocket message with the answer to ScanEscs."""
+
+    type: Literal[MessageType.ESC_SCAN] = MessageType.ESC_SCAN
+    payload: EscScan
 
 
 WebsocketMessage = Annotated[
@@ -144,6 +159,8 @@ WebsocketMessage = Annotated[
     | ShowToast
     | LogMessage
     | FlashMcuFirmware
-    | FlashEscFirmware,
+    | FlashEscFirmware
+    | ScanEscs
+    | EscScanResult,
     Field(discriminator="type"),
 ]

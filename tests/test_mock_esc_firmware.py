@@ -1,5 +1,7 @@
 import asyncio
+from unittest.mock import AsyncMock
 
+from rov_firmware.models.esc import EscSelection
 from tools.mock_esc_firmware import TARGET_VERSION, MockEscFirmware
 
 
@@ -43,5 +45,25 @@ def test_mock_esc_flash_survives_initiating_client_disconnect():
         versions, payload = mock.status_payload()
         assert versions == [TARGET_VERSION] * 8
         assert payload["stage"] == "succeeded"
+
+    asyncio.run(run_test())
+
+
+def test_mock_board_that_is_not_detected_can_be_chosen():
+    async def run_test():
+        mock = MockEscFirmware(flash_duration_seconds=0.01)
+        scan = (await mock.scan())["payload"]
+        assert [esc["image"] is None for esc in scan["escs"]] == [False] * 4 + [
+            True
+        ] * 4
+        chosen = scan["images"][1]["id"]
+        selection = EscSelection(
+            images=[None] * 4 + [chosen] * 4, chosen_by_hand=[5, 6, 7, 8]
+        )
+        assert await mock.start(AsyncMock(), selection)
+        while mock.active:
+            await asyncio.sleep(0.01)
+        scan = (await mock.scan())["payload"]
+        assert [esc["chosenByHand"] for esc in scan["escs"]] == [False] * 4 + [True] * 4
 
     asyncio.run(run_test())

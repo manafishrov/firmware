@@ -9,6 +9,7 @@ from typing import cast
 import pytest
 
 from rov_firmware import esc_firmware
+from rov_firmware.models.esc import EscEngine
 from rov_firmware.sensors.mcu import McuSensor
 
 
@@ -79,7 +80,7 @@ def test_full_upload_requires_binary_output_including_tenth_ack(monkeypatch, crl
         upload = esc_firmware._upload_image(
             reader,
             cast(asyncio.StreamWriter, transport),
-            image,
+            esc_firmware._Upload(image, EscEngine.AM32),
             bytearray(),
             transaction_id=1,
         )
