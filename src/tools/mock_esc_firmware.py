@@ -56,7 +56,7 @@ class MockEscFirmware:
         self._task: asyncio.Task[None] | None = None
         # Two 4-in-1 boards, of which the second does not say what it is.
         self._boards: list[str | None] = ["SKYSTARS_AM60_V2_F421"] * 4 + [None] * 4
-        self._chosen: dict[int, str] = {}
+        self._chosen: dict[int, list[str]] = {}
         self._selection: EscSelection | None = None
         self._logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ class MockEscFirmware:
                 self.versions[slot] = TARGET_VERSION
                 self._boards[slot] = _BUNDLE.images[image].board
                 if slot + 1 in self._selection.chosen_by_hand:
-                    self._chosen[slot] = image
+                    self._chosen[slot] = [image]
 
     async def _send_message(
         self, send_message: MockMessageSender, message: dict[str, Any]

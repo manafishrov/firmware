@@ -153,10 +153,19 @@ def test_wrong_choice_can_be_corrected(bundle):
     assert scan.escs[0].chosen_by_hand
     assert plan_jobs(_select(AM60, by_hand=[1]), scan, bundle)[0].chosen_by_hand
 
+    # If correcting it fails before anything is written, it can still be corrected.
+    esc_recovery.record_flashed_image((0,), AM60, chosen_by_hand=True)
+    for board in (F60, AM60):
+        report = replace(AM60_ESC, board=board[5:])
+        chosen = esc_recovery.chosen_esc_images()
+        assert _scan(bundle, report, chosen=chosen).escs[0].chosen_by_hand
+    esc_recovery.record_flashed_image((0,), BLUEJAY, chosen_by_hand=False)
+    esc_recovery.record_flashed_image((0,), F60, chosen_by_hand=True)
+
     # Updating it again changes nothing about that. Another board does.
     esc_recovery.record_flashed_image((0,), F60, chosen_by_hand=False)
-    assert esc_recovery.chosen_esc_images() == {0: F60}
-    esc_recovery.record_flashed_image((0,), AM60, chosen_by_hand=False)
+    assert esc_recovery.chosen_esc_images() == {0: [F60]}
+    esc_recovery.record_flashed_image((0,), BLUEJAY, chosen_by_hand=False)
     assert esc_recovery.chosen_esc_images() == {}
 
 

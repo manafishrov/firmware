@@ -36,6 +36,7 @@ from .esc_recovery import (
     chosen_esc_images,
     clear_recovery_required,
     failed_esc_slots,
+    keep_recovery_required,
     mark_recovery_required,
     record_flashed_image,
 )
@@ -927,7 +928,12 @@ async def _perform_update(
             chosen_esc_images(),
         )
         jobs = plan_jobs(selection or select_tested_boards(scan), scan, bundle)
-        if missing := failed_esc_slots().difference(*(job.slots for job in jobs)):
+        # An ESC can also say itself that an earlier flash did not finish, even if this
+        # Pi has no record of it.
+        unresolved = failed_esc_slots() | {
+            esc.esc - 1 for esc in scan.escs if esc.interrupted
+        }
+        if missing := unresolved.difference(*(job.slots for job in jobs)):
             msg = (
                 f"ESCs {_format_escs(missing)} still need firmware from an earlier "
                 "update, but were not found or not selected. Check their connections "
@@ -945,7 +951,7 @@ async def _perform_update(
         done = 0
         for job, upload in zip(jobs, uploads, strict=True):
             weight = job.image.size * len(job.slots)
-            await _flash_job(
+            skipped = await _flash_job(
                 state,
                 (reader, writer),
                 job,
@@ -956,9 +962,19 @@ async def _perform_update(
                 recovery=recovery,
             )
             done += weight
-            if not recovery:
+            # The Pico verified every ESC it did not skip, and skips only before it
+            # writes anything. What is left was unresolved before.
+            unresolved -= set(job.slots) - skipped
+            if unresolved:
+                keep_recovery_required(bundle.version, unresolved)
+            else:
                 clear_esc_firmware_recovery_required(state)
-        clear_esc_firmware_recovery_required(state)
+            if skipped:
+                msg = (
+                    f"ESCs {_format_escs(skipped)} stopped responding before they were "
+                    "flashed. Check their connections and retry"
+                )
+                raise EscFirmwareUpdateError(msg)
     return jobs
 
 
@@ -983,7 +999,8 @@ async def _flash_job(  # noqa: PLR0913 - transaction inputs remain explicit for 
     version: str,
     transaction_id: int,
     recovery: bool,
-) -> None:
+) -> frozenset[int]:
+    """Flash one image and return the slots the Pico skipped."""
     log_info(
         f"Flashing {job.image.id} {version} to ESCs {_format_escs(job.slots)}"
         f"{' as chosen by hand' if job.chosen_by_hand else ''}"
@@ -994,7 +1011,7 @@ async def _flash_job(  # noqa: PLR0913 - transaction inputs remain explicit for 
         set_esc_firmware_recovery_required(state, version, slots=job.slots)
         record_flashed_image(job.slots, job.image.id, chosen_by_hand=job.chosen_by_hand)
 
-    skipped = await _run_update(
+    return await _run_update(
         *streams,
         upload,
         progress,
@@ -1002,12 +1019,6 @@ async def _flash_job(  # noqa: PLR0913 - transaction inputs remain explicit for 
         recovery=recovery,
         transaction_id=transaction_id,
     )
-    if skipped:
-        msg = (
-            f"ESCs {_format_escs(skipped)} stopped responding before they were "
-            "flashed. Check their connections and retry"
-        )
-        raise EscFirmwareUpdateError(msg)
 
 
 def _format_escs(escs: Iterable[int]) -> str:

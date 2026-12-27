@@ -75,13 +75,17 @@ def mark_recovery_required(
     slots: tuple[int, ...] = (),
 ) -> None:
     """Durably record that normal motor output must stay blocked."""
-    failed = failed_esc_slots().union(slots)
+    keep_recovery_required(target_version, failed_esc_slots().union(slots))
+
+
+def keep_recovery_required(target_version: str | None, slots: set[int]) -> None:
+    """Durably record exactly which ESCs still need firmware."""
     path = _RECOVERY_JOURNAL_PATH
     payload: dict[str, Any] = {
         "schemaVersion": 1,
         "phase": "commit",
         "targetVersion": target_version,
-        "failedSlots": sorted(failed),
+        "failedSlots": sorted(slots),
     }
     _write_durably(path, payload)
 
@@ -95,15 +99,18 @@ def clear_recovery_required() -> None:
     _fsync_directory(path.parent)
 
 
-def chosen_esc_images() -> dict[int, str]:
-    """Return the images the user chose, by zero-based slot.
+def chosen_esc_images() -> dict[int, list[str]]:
+    """Return every image the user chose for a slot, counted from zero.
 
     After such a flash the ESC reports the chosen board, right or wrong. Without this
     record the ROV would trust that name, and a wrong choice could not be corrected.
+    Earlier choices stay listed, because a flash that fails can leave any of them.
     """
     try:
         images = json.loads(_CHOSEN_BOARDS_PATH.read_bytes())["images"]
-        return {int(slot): str(image) for slot, image in images.items()}
+        return {
+            int(slot): [str(name) for name in names] for slot, names in images.items()
+        }
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
@@ -113,12 +120,12 @@ def record_flashed_image(
 ) -> None:
     """Remember whether the user or the ESC named the board in these slots."""
     images = chosen_esc_images()
-    before = dict(images)
     for slot in slots:
-        if chosen_by_hand:
-            images[slot] = image
-        elif images.get(slot) != image:
+        names = images.get(slot, [])
+        if chosen_by_hand and image not in names:
+            images[slot] = [*names, image]
+        elif not chosen_by_hand and image not in names:
             _ = images.pop(slot, None)
-    if images != before:
-        payload = {"images": {str(slot): name for slot, name in images.items()}}
+    if images != chosen_esc_images():
+        payload = {"images": {str(slot): names for slot, names in images.items()}}
         _write_durably(_CHOSEN_BOARDS_PATH, payload)

@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import hashlib
 from pathlib import Path
 import struct
@@ -1058,7 +1059,57 @@ def test_each_board_gets_its_own_image(rov_state, monkeypatch, esc_bank):
         (EscEngine.BLUEJAY, (4, 5, 6, 7), True),
     ]
     assert not recovery_journal_exists()
-    assert chosen_esc_images() == dict.fromkeys(range(4, 8), BLUEJAY)
+    assert chosen_esc_images() == {slot: [BLUEJAY] for slot in range(4, 8)}
+
+
+def test_esc_that_reports_an_interrupted_flash_must_be_selected(
+    rov_state, monkeypatch, esc_bank
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports = [
+        dataclasses.replace(report, interrupted=report.slot == 0)
+        for report in _am60_bank()
+    ]
+    update = AsyncMock(return_value=frozenset())
+    monkeypatch.setattr(esc_firmware, "_run_update", update)
+    # The Pi knows that recovery is needed, but not for which ESC.
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, None)
+
+    others = EscSelection(images=[None] + [AM60] * 7)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, others, show_toasts=False)
+    )
+    assert "ESCs 1 still need firmware" in str(rov_state.esc_firmware_update.error)
+    update.assert_not_awaited()
+    assert recovery_journal_exists()
+
+    first = EscSelection(images=[AM60] + [None] * 7)
+    assert asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, first, show_toasts=False)
+    )
+    assert not recovery_journal_exists()
+
+
+@pytest.mark.usefixtures("esc_bank")
+@pytest.mark.parametrize("was_unresolved", [False, True])
+def test_removed_esc_keeps_the_lock_only_if_it_was_unresolved(
+    rov_state, monkeypatch, was_unresolved
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    if was_unresolved:
+        esc_firmware.set_esc_firmware_recovery_required(rov_state, None, slots=(1,))
+
+    async def skip_second(*_args, on_commit_started, **_kwargs):
+        on_commit_started()
+        return frozenset({1})
+
+    monkeypatch.setattr(esc_firmware, "_run_update", skip_second)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert "ESCs 2 stopped responding" in str(rov_state.esc_firmware_update.error)
+    assert esc_firmware.failed_esc_slots() == ({1} if was_unresolved else set())
+    assert rov_state.esc_firmware_recovery_required == was_unresolved
 
 
 def test_failure_of_the_second_board_leaves_the_first_one_done(

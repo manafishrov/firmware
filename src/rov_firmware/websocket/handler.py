@@ -75,7 +75,9 @@ async def handle_message(
         case MessageType.CONFIRM_CONFIG:
             handle_confirm_config(state, cast(str, payload))
         case MessageType.FLASH_ESC_FIRMWARE:
-            selection = cast(EscSelection | None, payload)
+            _ = await flash_esc_firmware(state, serial_manager, show_toasts=True)
+        case MessageType.FLASH_ESCS:
+            selection = cast(EscSelection, payload)
             _ = await flash_esc_firmware(
                 state, serial_manager, selection, show_toasts=True
             )

@@ -125,10 +125,19 @@ class FlashMcuFirmware(CamelCaseModel):
 
 
 class FlashEscFirmware(CamelCaseModel):
-    """WebSocket message for flashing ESCs. Older apps send no selection."""
+    """WebSocket message of apps that cannot select ESCs, for flashing all of them."""
 
     type: Literal[MessageType.FLASH_ESC_FIRMWARE] = MessageType.FLASH_ESC_FIRMWARE
-    payload: EscSelection | None = None
+
+
+class FlashEscs(CamelCaseModel):
+    """WebSocket message for flashing the selected ESCs.
+
+    It has its own type because older firmware would flash every ESC instead.
+    """
+
+    type: Literal[MessageType.FLASH_ESCS] = MessageType.FLASH_ESCS
+    payload: EscSelection
 
 
 class ScanEscs(CamelCaseModel):
@@ -160,6 +169,7 @@ WebsocketMessage = Annotated[
     | LogMessage
     | FlashMcuFirmware
     | FlashEscFirmware
+    | FlashEscs
     | ScanEscs
     | EscScanResult,
     Field(discriminator="type"),

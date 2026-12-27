@@ -674,7 +674,7 @@ async def _handle_client(websocket: ServerConnection) -> None:  # noqa: C901,PLR
                         MCU_FLASH_TASK = asyncio.create_task(
                             run_flash_firmware(cast(str, payload))
                         )
-                elif msg_type == "flashEscFirmware":
+                elif msg_type in ("flashEscFirmware", "flashEscs"):
                     mcu_flash_active = (
                         MCU_FLASH_TASK is not None and not MCU_FLASH_TASK.done()
                     )

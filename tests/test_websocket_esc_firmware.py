@@ -12,14 +12,14 @@ def test_flash_esc_firmware_message_round_trips():
     message = websocket_message_adapter.validate_python({"type": "flashEscFirmware"})
 
     assert isinstance(message, FlashEscFirmware)
-    assert message.payload is None
+    assert message.model_dump(by_alias=True) == {"type": "flashEscFirmware"}
 
 
 def test_flash_esc_firmware_message_runs_verified_updater(rov_state, monkeypatch):
     serial_manager = SerialManager(rov_state)
     calls = []
 
-    async def fake_flash(state, manager, selection, *, show_toasts):
+    async def fake_flash(state, manager, selection=None, *, show_toasts):
         calls.append((state, manager, selection, show_toasts))
         return True
 
@@ -27,13 +27,18 @@ def test_flash_esc_firmware_message_runs_verified_updater(rov_state, monkeypatch
     images = ["am32/BOARD"] + [None] * 7
     payload = {"images": images, "chosenByHand": [1]}
     message = websocket_message_adapter.validate_python(
-        {"type": "flashEscFirmware", "payload": payload}
+        {"type": "flashEscs", "payload": payload}
     )
+    legacy = websocket_message_adapter.validate_python({"type": "flashEscFirmware"})
 
     asyncio.run(handler.handle_message(rov_state, serial_manager, message))
+    asyncio.run(handler.handle_message(rov_state, serial_manager, legacy))
 
     selection = EscSelection(images=images, chosen_by_hand=[1])
-    assert calls == [(rov_state, serial_manager, selection, True)]
+    assert calls == [
+        (rov_state, serial_manager, selection, True),
+        (rov_state, serial_manager, None, True),
+    ]
 
 
 def test_scan_escs_message_is_answered_only_when_it_succeeds(rov_state, monkeypatch):

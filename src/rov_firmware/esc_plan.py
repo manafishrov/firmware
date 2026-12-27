@@ -55,7 +55,7 @@ def _layout(engine: EscEngine, size: int) -> str:
 
 
 def describe_scan(
-    reports: list[EscReport], bundle: EscBundle, chosen: Mapping[int, str]
+    reports: list[EscReport], bundle: EscBundle, chosen: Mapping[int, list[str]]
 ) -> EscScan:
     """Match every ESC to its image, and list the images it could take instead."""
     escs = []
@@ -84,7 +84,7 @@ def describe_scan(
                 ),
                 image=None if image is None else image.id,
                 chosen_by_hand=image is not None
-                and chosen.get(report.slot) == image.id,
+                and image.id in chosen.get(report.slot, []),
                 interrupted=report.interrupted,
             )
         )
