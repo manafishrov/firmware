@@ -1035,7 +1035,9 @@ def test_each_board_gets_its_own_image(rov_state, monkeypatch, esc_bank):
         for slot in range(4, 8)
     ]
     selection = EscSelection(
-        images=[AM60] * 4 + [BLUEJAY] * 4, chosen_by_hand=[5, 6, 7, 8]
+        images=[AM60] * 4 + [BLUEJAY] * 4,
+        reported=[AM60[5:]] * 4 + [None] * 4,
+        chosen_by_hand=[5, 6, 7, 8],
     )
     uploads = []
 
@@ -1075,7 +1077,8 @@ def test_esc_that_reports_an_interrupted_flash_must_be_selected(
     # The Pi knows that recovery is needed, but not for which ESC.
     esc_firmware.set_esc_firmware_recovery_required(rov_state, None)
 
-    others = EscSelection(images=[None] + [AM60] * 7)
+    reported: list[str | None] = [AM60[5:]] * 8
+    others = EscSelection(images=[None] + [AM60] * 7, reported=reported)
     assert not asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, others, show_toasts=False)
     )
@@ -1083,11 +1086,63 @@ def test_esc_that_reports_an_interrupted_flash_must_be_selected(
     update.assert_not_awaited()
     assert recovery_journal_exists()
 
-    first = EscSelection(images=[AM60] + [None] * 7)
+    first = EscSelection(images=[AM60] + [None] * 7, reported=reported)
     assert asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, first, show_toasts=False)
     )
     assert not recovery_journal_exists()
+
+
+@pytest.mark.parametrize("flash", [False, True])
+def test_interrupted_flash_locks_the_thrusters_even_without_a_record(
+    rov_state, monkeypatch, esc_bank, flash
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports[2] = dataclasses.replace(esc_bank.reports[2], interrupted=True)
+    if flash:
+        # Refused, because it leaves out the ESC that needs it.
+        selection = EscSelection(images=[AM60] + [None] * 7, reported=[AM60[5:]] * 8)
+        assert not asyncio.run(
+            esc_firmware.flash_esc_firmware(
+                rov_state, manager, selection, show_toasts=False
+            )
+        )
+    else:
+        scan = asyncio.run(
+            esc_firmware.scan_escs(rov_state, manager, show_toasts=False)
+        )
+        assert scan is not None and scan.escs[2].interrupted
+    assert rov_state.esc_firmware_recovery_required
+    assert esc_firmware.failed_esc_slots() == {2}
+
+
+@pytest.mark.usefixtures("esc_bank")
+def test_failure_does_not_lock_an_esc_that_was_skipped(rov_state, monkeypatch):
+    manager = _connected_manager(rov_state, monkeypatch)
+
+    async def fail_first(*_args, on_commit_started, **_kwargs):
+        on_commit_started()
+        msg = "ESC 1 failed"
+        failure = esc_firmware._PostCommitFailureError(
+            msg, recovery_required=True, failed_slot=0
+        )
+        failure.skipped = frozenset({1})
+        raise failure
+
+    monkeypatch.setattr(esc_firmware, "_run_update", fail_first)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert esc_firmware.failed_esc_slots() == {0, 2, 3, 4, 5, 6, 7}
+
+
+def test_failure_reports_which_escs_were_skipped():
+    statuses = _status_packet(
+        esc_firmware._Status.MOTOR_SKIPPED, motor=1, error=7
+    ) + _status_packet(esc_firmware._Status.FAILED, 1, motor=0, error=9)
+    with pytest.raises(esc_firmware._PostCommitFailureError) as failure:
+        _run_committed_update(statuses)
+    assert failure.value.skipped == {1}
 
 
 @pytest.mark.usefixtures("esc_bank")
@@ -1132,7 +1187,9 @@ def test_failure_of_the_second_board_leaves_the_first_one_done(
         return frozenset()
 
     monkeypatch.setattr(esc_firmware, "_run_update", program)
-    selection = EscSelection(images=[AM60] * 7 + [F60])
+    selection = EscSelection(
+        images=[AM60] * 7 + [F60], reported=[AM60[5:]] * 7 + [F60[5:]]
+    )
     assert not asyncio.run(
         esc_firmware.flash_esc_firmware(
             rov_state, manager, selection, show_toasts=False

@@ -25,7 +25,8 @@ def test_flash_esc_firmware_message_runs_verified_updater(rov_state, monkeypatch
 
     monkeypatch.setattr(handler, "flash_esc_firmware", fake_flash)
     images = ["am32/BOARD"] + [None] * 7
-    payload = {"images": images, "chosenByHand": [1]}
+    reported = [None] * 8
+    payload = {"images": images, "reported": reported, "chosenByHand": [1]}
     message = websocket_message_adapter.validate_python(
         {"type": "flashEscs", "payload": payload}
     )
@@ -34,7 +35,7 @@ def test_flash_esc_firmware_message_runs_verified_updater(rov_state, monkeypatch
     asyncio.run(handler.handle_message(rov_state, serial_manager, message))
     asyncio.run(handler.handle_message(rov_state, serial_manager, legacy))
 
-    selection = EscSelection(images=images, chosen_by_hand=[1])
+    selection = EscSelection(images=images, reported=reported, chosen_by_hand=[1])
     assert calls == [
         (rov_state, serial_manager, selection, True),
         (rov_state, serial_manager, None, True),

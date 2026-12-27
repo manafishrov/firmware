@@ -58,7 +58,9 @@ def test_mock_board_that_is_not_detected_can_be_chosen():
         ] * 4
         chosen = scan["images"][1]["id"]
         selection = EscSelection(
-            images=[None] * 4 + [chosen] * 4, chosen_by_hand=[5, 6, 7, 8]
+            images=[None] * 4 + [chosen] * 4,
+            reported=[esc["board"] for esc in scan["escs"]],
+            chosen_by_hand=[5, 6, 7, 8],
         )
         assert await mock.start(AsyncMock(), selection)
         while mock.active:

@@ -117,7 +117,10 @@ def select_tested_boards(scan: EscScan) -> EscSelection:
             "Update the Manafish app to choose its firmware"
         )
         raise EscPlanError(msg)
-    return EscSelection(images=[esc.image for esc in scan.escs])
+    return EscSelection(
+        images=[esc.image for esc in scan.escs],
+        reported=[esc.board for esc in scan.escs],
+    )
 
 
 def plan_jobs(
@@ -129,7 +132,9 @@ def plan_jobs(
     another board than the chosen one was replaced, or the choice is wrong.
     """
     jobs: dict[tuple[str, bool], list[int]] = {}
-    for esc, image_id in zip(scan.escs, selection.images, strict=True):
+    for esc, image_id, reported in zip(
+        scan.escs, selection.images, selection.reported, strict=True
+    ):
         if image_id is None:
             continue
         image = bundle.images.get(image_id)
@@ -138,6 +143,9 @@ def plan_jobs(
             raise EscPlanError(msg)
         if esc.layout is None:
             msg = f"ESC {esc.esc} did not respond, or is not a kind we support"
+            raise EscPlanError(msg)
+        if esc.board != reported:
+            msg = f"ESC {esc.esc} is not the one that was found before. Check the ESCs again"
             raise EscPlanError(msg)
         if _layout(image.engine, image.size) != esc.layout:
             msg = (
@@ -149,9 +157,7 @@ def plan_jobs(
             msg = f"ESC {esc.esc} is a {esc.board}, not a {image.board}. Check the ESCs again"
             raise EscPlanError(msg)
         if by_hand and esc.esc not in selection.chosen_by_hand:
-            msg = (
-                f"ESC {esc.esc} no longer says which board it is. Check the ESCs again"
-            )
+            msg = f"ESC {esc.esc} does not say that it is a {image.board}"
             raise EscPlanError(msg)
         jobs.setdefault((image_id, by_hand), []).append(esc.esc - 1)
     if not jobs:

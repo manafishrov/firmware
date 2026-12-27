@@ -65,9 +65,14 @@ def _scan(bundle, *reports, chosen=None):
     return describe_scan(bank, bundle, chosen or {})
 
 
-def _select(*images, by_hand=()):
-    padded = [*images, *[None] * (8 - len(images))]
-    return EscSelection(images=padded, chosen_by_hand=list(by_hand))
+def _pad(values):
+    return [*values, *[None] * (8 - len(values))]
+
+
+def _select(*images, by_hand=(), reported=(AM60[5:],)):
+    return EscSelection(
+        images=_pad(images), chosen_by_hand=list(by_hand), reported=_pad(reported)
+    )
 
 
 def test_bundle_refuses_damaged_images_and_newer_formats(folder, bundle):
@@ -111,7 +116,8 @@ def test_board_without_an_image_counts_as_not_detected(bundle):
 def test_boards_are_grouped_by_image(bundle):
     bluejay = EscReport(0, EscState.DETECTED, EscEngine.BLUEJAY, 0xB2, board="A_H_05")
     scan = _scan(bundle, AM60_ESC, bluejay, AM60_ESC)
-    jobs = plan_jobs(_select(AM60, BLUEJAY, AM60), scan, bundle)
+    reported = (AM60[5:], "A_H_05", AM60[5:])
+    jobs = plan_jobs(_select(AM60, BLUEJAY, AM60, reported=reported), scan, bundle)
     assert [(job.image.id, job.slots, job.chosen_by_hand) for job in jobs] == [
         (AM60, (0, 2), False),
         (BLUEJAY, (1,), False),
@@ -125,10 +131,15 @@ def test_boards_are_grouped_by_image(bundle):
         (_select("am32/NOTHING"), "no ESC firmware called"),
         (_select(F60), "is a SKYSTARS_AM60_V2_F421, not a SKYSTARS_F60_F421"),
         (_select(F60, by_hand=[1]), "is a SKYSTARS_AM60_V2_F421, not a"),
-        (_select(None, AM60), "no longer says which board"),
+        (_select(None, AM60), "does not say that it is a SKYSTARS_AM60"),
         (_select(None, G071, by_hand=[2]), "does not fit the chip of ESC 2"),
         (_select(None, BLUEJAY, by_hand=[2]), "does not fit the chip of ESC 2"),
         (_select(None, None, AM60, by_hand=[3]), "did not respond"),
+        (_select(AM60, reported=(None,)), "not the one that was found before"),
+        (
+            _select(None, AM60, by_hand=[2], reported=(None, F60[5:])),
+            "not the one that was found before",
+        ),
         (_select(None, None, None, AM60, by_hand=[4]), "did not respond"),
     ],
 )
@@ -143,7 +154,9 @@ def test_images_that_do_not_belong_are_refused(bundle, selection, error):
 @pytest.mark.usefixtures("rov_state")
 def test_wrong_choice_can_be_corrected(bundle):
     unnamed = replace(AM60_ESC, board=None, state=EscState.NOT_DETECTED)
-    jobs = plan_jobs(_select(F60, by_hand=[1]), _scan(bundle, unnamed), bundle)
+    jobs = plan_jobs(
+        _select(F60, by_hand=[1], reported=()), _scan(bundle, unnamed), bundle
+    )
     assert jobs[0].chosen_by_hand
     esc_recovery.record_flashed_image((0,), F60, chosen_by_hand=True)
 
@@ -151,7 +164,11 @@ def test_wrong_choice_can_be_corrected(bundle):
     chosen = esc_recovery.chosen_esc_images()
     scan = _scan(bundle, replace(AM60_ESC, board=F60[5:]), chosen=chosen)
     assert scan.escs[0].chosen_by_hand
-    assert plan_jobs(_select(AM60, by_hand=[1]), scan, bundle)[0].chosen_by_hand
+    correction = _select(AM60, by_hand=[1], reported=(F60[5:],))
+    assert plan_jobs(correction, scan, bundle)[0].chosen_by_hand
+    # The same decision does not count for an ESC that took its place.
+    with pytest.raises(EscPlanError, match="not the one that was found"):
+        plan_jobs(correction, _scan(bundle, unnamed, chosen=chosen), bundle)
 
     # If correcting it fails before anything is written, it can still be corrected.
     esc_recovery.record_flashed_image((0,), AM60, chosen_by_hand=True)

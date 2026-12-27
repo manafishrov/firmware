@@ -64,5 +64,9 @@ class EscSelection(CamelCaseModel):
     images: Annotated[
         list[str | None], Field(min_length=NUM_MOTORS, max_length=NUM_MOTORS)
     ]
+    # What each ESC called itself when the user decided.
+    reported: Annotated[
+        list[str | None], Field(min_length=NUM_MOTORS, max_length=NUM_MOTORS)
+    ]
     # ESCs, counted from 1, whose board the user named and not the ESC.
     chosen_by_hand: list[int] = Field(default_factory=list)
