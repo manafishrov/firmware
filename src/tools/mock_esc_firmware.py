@@ -3,9 +3,13 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
+from pathlib import Path
 import time
 from typing import Any
 
+from rov_firmware.esc_bundle import EscBundle, EscImage
+from rov_firmware.esc_plan import EscReport, describe_scan
+from rov_firmware.models.esc import EscEngine, EscSelection, EscState
 from rov_firmware.models.system import (
     EscFirmwareUpdate,
     EscFirmwareUpdateStage,
@@ -20,6 +24,24 @@ ESC_PROGRAM_PERCENT = PERCENT_COMPLETE - ESC_UPLOAD_PERCENT
 TARGET_VERSION = "2.21.0-rc.1"
 INITIAL_VERSION = "2.20.0-rc.1"
 
+_BOARDS = [
+    (EscEngine.AM32, "SKYSTARS_AM60_V2_F421", "Skystars AM60 V2", 27648),
+    (EscEngine.AM32, "SKYSTARS_F60_F421", None, 27648),
+    (EscEngine.AM32, "SKYSTARS_KM65_F421", None, 27648),
+    (EscEngine.AM32, "SPEEDYBEE_F421", None, 27648),
+    (EscEngine.BLUEJAY, "A_H_05", None, 7168),
+]
+_BUNDLE = EscBundle(
+    TARGET_VERSION,
+    {
+        image.id: image
+        for image in (
+            EscImage(engine, board, name, name is not None, size, "", Path())
+            for engine, board, name, size in _BOARDS
+        )
+    },
+)
+
 MockMessageSender = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -32,6 +54,10 @@ class MockEscFirmware:
         self.update = EscFirmwareUpdate()
         self.versions: list[str | None] = [INITIAL_VERSION] * ESC_COUNT
         self._task: asyncio.Task[None] | None = None
+        # Two 4-in-1 boards, of which the second does not say what it is.
+        self._boards: list[str | None] = ["SKYSTARS_AM60_V2_F421"] * 4 + [None] * 4
+        self._chosen: dict[int, list[str]] = {}
+        self._selection: EscSelection | None = None
         self._logger = logging.getLogger(__name__)
 
     @property
@@ -44,7 +70,7 @@ class MockEscFirmware:
         if (
             self.update.stage == EscFirmwareUpdateStage.AWAITING_TELEMETRY
             and self.update.target_version is not None
-            and all(version == self.update.target_version for version in self.versions)
+            and self.update.target_version in self.versions
         ):
             self.update.stage = EscFirmwareUpdateStage.SUCCEEDED
         return (
@@ -52,10 +78,41 @@ class MockEscFirmware:
             self.update.model_dump(by_alias=True, mode="json"),
         )
 
-    async def start(self, send_message: MockMessageSender) -> bool:
+    async def scan(self) -> dict[str, Any] | None:
+        """Pretend to look at the ESCs and return the escScan message."""
+        if (
+            self.active
+            or self.update.stage == EscFirmwareUpdateStage.AWAITING_TELEMETRY
+        ):
+            return None
+        self.update = EscFirmwareUpdate(
+            active=True, stage=EscFirmwareUpdateStage.PREFLIGHT
+        )
+        await asyncio.sleep(self.flash_duration_seconds)
+        self.update = EscFirmwareUpdate()
+        reports = [
+            EscReport(
+                slot,
+                EscState.NOT_DETECTED if board is None else EscState.DETECTED,
+                EscEngine.AM32,
+                0x1F,
+                board=board,
+            )
+            for slot, board in enumerate(self._boards)
+        ]
+        scan = describe_scan(reports, _BUNDLE, self._chosen)
+        return {
+            "type": "escScan",
+            "payload": scan.model_dump(by_alias=True, mode="json"),
+        }
+
+    async def start(
+        self, send_message: MockMessageSender, selection: EscSelection | None = None
+    ) -> bool:
         """Start one shared update, rejecting any overlapping request."""
-        if self.active:
+        if self.active or (selection is not None and not any(selection.images)):
             return False
+        self._selection = selection
         self._task = asyncio.create_task(self._run(send_message))
         return True
 
@@ -110,7 +167,7 @@ class MockEscFirmware:
             self.update.stage = EscFirmwareUpdateStage.AWAITING_TELEMETRY
             self.update.progress = PERCENT_COMPLETE
             self.update.current_esc = None
-            self.versions = [TARGET_VERSION] * ESC_COUNT
+            self._store_selection()
             await self._send_message(send_message, self._success_toast())
             self._logger.info("Mock ESC firmware flash complete")
         except asyncio.CancelledError:
@@ -123,6 +180,17 @@ class MockEscFirmware:
             self.update.stage = EscFirmwareUpdateStage.FAILED
             self.update.error = "Mock update failed"
             self._logger.exception("Error in mock ESC firmware flash")
+
+    def _store_selection(self) -> None:
+        if self._selection is None:
+            self.versions = [TARGET_VERSION] * ESC_COUNT
+            return
+        for slot, image in enumerate(self._selection.images):
+            if image is not None:
+                self.versions[slot] = TARGET_VERSION
+                self._boards[slot] = _BUNDLE.images[image].board
+                if slot + 1 in self._selection.chosen_by_hand:
+                    self._chosen[slot] = [image]
 
     async def _send_message(
         self, send_message: MockMessageSender, message: dict[str, Any]

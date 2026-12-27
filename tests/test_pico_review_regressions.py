@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-from pathlib import Path
 import struct
 import time
 from unittest.mock import AsyncMock, Mock
@@ -11,7 +10,10 @@ import numpy as np
 import pytest
 
 from rov_firmware import esc_firmware, pico_protocol as wire
+from rov_firmware.esc_bundle import EscBundle
+from rov_firmware.esc_plan import EscReport
 from rov_firmware.models.config import ThrusterProtocol
+from rov_firmware.models.esc import EscEngine, EscState
 from rov_firmware.pico_control import CONTROL_INTERVAL, PicoControl
 from rov_firmware.serial import SerialManager
 from rov_firmware.websocket.receive import actions
@@ -53,10 +55,19 @@ def test_started_esc_update_always_releases_its_maintenance(
     endpoint, monkeypatch, outcome
 ):
     state = endpoint.state
-    release = (Path("bundled.bin"), "2.21.0", b"validated image")
+    job = Mock(slots=(0,), image=Mock(size=1, engine=EscEngine.AM32))
     monkeypatch.setattr(
-        esc_firmware, "_preflight_update", AsyncMock(return_value=release)
+        esc_firmware,
+        "_preflight_update",
+        AsyncMock(return_value=EscBundle("2.21.0", {})),
     )
+    absent = [EscReport(slot, EscState.ABSENT) for slot in range(8)]
+
+    async def scan(_reader, _writer, reports, **_kwargs):
+        reports.update((report.slot, report) for report in absent)
+
+    monkeypatch.setattr(esc_firmware, "_scan_escs", scan)
+    monkeypatch.setattr(esc_firmware, "plan_jobs", Mock(return_value=[job]))
     monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
     monkeypatch.setattr(esc_firmware, "_abort_update", AsyncMock())
     monkeypatch.setattr(esc_firmware, "clear_esc_firmware_recovery_required", Mock())

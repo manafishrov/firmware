@@ -40,15 +40,15 @@
       flake = false;
     };
     mcu-firmware-pico = {
-      url = "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico-v1.0.6.uf2";
+      url = "https://github.com/manafishrov/mcu-firmware/releases/download/v1.1.0-rc.1/pico-v1.1.0-rc.1.uf2";
       flake = false;
     };
     mcu-firmware-pico2 = {
-      url = "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico2-v1.0.6.uf2";
+      url = "https://github.com/manafishrov/mcu-firmware/releases/download/v1.1.0-rc.1/pico2-v1.1.0-rc.1.uf2";
       flake = false;
     };
     esc-firmware = {
-      url = "https://github.com/manafishrov/esc-firmware/releases/download/v2.22.0/AM32_SKYSTARS_AM60_V2_F421_2.22.0.bin";
+      url = "https://github.com/manafishrov/esc-firmware/releases/download/v3.0.0-rc.1/manafish-esc-v3.0.0-rc.1.tar.gz";
       flake = false;
     };
   };

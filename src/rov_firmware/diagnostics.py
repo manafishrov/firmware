@@ -56,10 +56,12 @@ def log_diagnostic(event: str, **fields: object) -> None:
 def firmware_manifest(home: Path) -> list[dict[str, object]]:
     """Hash staged images off the control loop; never inspect keys or credentials."""
     images: list[dict[str, object]] = []
-    for directory, pattern in (("mcu-firmware", "*.uf2"), ("esc-firmware", "esc-v*.*")):
+    for directory, pattern in (
+        ("mcu-firmware", "*.uf2"),
+        # The manifest lists the size and checksum of every ESC image.
+        ("esc-firmware/bundle", "manifest.json"),
+    ):
         for path in sorted((home / directory).glob(pattern)):
-            if path.suffix not in {".uf2", ".bin", ".hex"}:
-                continue
             try:
                 with path.open("rb") as image:
                     digest = hashlib.file_digest(image, "sha256").hexdigest()

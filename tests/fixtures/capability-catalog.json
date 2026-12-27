@@ -623,7 +623,8 @@
         "currentEsc": null,
         "targetVersion": null,
         "error": null,
-        "recoveryRequired": false
+        "recoveryRequired": false,
+        "canScan": true
       },
       "sequence": 24,
       "timestamp": 0,

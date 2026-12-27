@@ -131,16 +131,18 @@ def test_sampler_uses_capture_time_after_power_probe(recorder, monkeypatch):
 
 def test_manifest_hashes_only_images_not_keys_or_config(tmp_path):
     image = tmp_path / "mcu-firmware" / "pico-v1.0.3-rc.6.uf2"
-    image.parent.mkdir()
-    image.write_bytes(b"binary\x00\x0aimage")
-    (image.parent / "private.key").write_text("do not read me")
-    entries = diagnostics.firmware_manifest(tmp_path)
-    assert entries == [
+    bundle = tmp_path / "esc-firmware" / "bundle" / "manifest.json"
+    for path in (image, bundle):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"binary\x00\x0aimage" + path.name.encode())
+        (path.parent / "private.key").write_text("do not read me")
+    assert diagnostics.firmware_manifest(tmp_path) == [
         {
-            "file": image.name,
-            "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
-            "bytes": image.stat().st_size,
+            "file": path.name,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "bytes": path.stat().st_size,
         }
+        for path in (image, bundle)
     ]
 
 

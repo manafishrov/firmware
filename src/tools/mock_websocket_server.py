@@ -19,6 +19,7 @@ from websockets import ServerConnection
 from rov_firmware.custom_actions.api import dispatch
 from rov_firmware.custom_actions.runtime import STATUS_PERIOD, CustomActionRuntime
 from rov_firmware.models.config import CURRENT_FIRMWARE_VERSION, RovConfig
+from rov_firmware.models.esc import EscSelection
 from rov_firmware.rov_state import RovState
 from tools.mock_esc_firmware import MockEscFirmware
 
@@ -673,17 +674,26 @@ async def _handle_client(websocket: ServerConnection) -> None:  # noqa: C901,PLR
                         MCU_FLASH_TASK = asyncio.create_task(
                             run_flash_firmware(cast(str, payload))
                         )
-                elif msg_type == "flashEscFirmware":
+                elif msg_type in ("flashEscFirmware", "flashEscs"):
                     mcu_flash_active = (
                         MCU_FLASH_TASK is not None and not MCU_FLASH_TASK.done()
                     )
                     started = False
                     if not mcu_flash_active:
-                        started = await MOCK_ESC_FIRMWARE.start(send_mock_message)
+                        started = await MOCK_ESC_FIRMWARE.start(
+                            send_mock_message,
+                            EscSelection.model_validate(payload)
+                            if msg_type == "flashEscs"
+                            else None,
+                        )
                     if not started:
                         await reject_concurrent_firmware_flash(
                             ESC_FLASH_TOAST_ID, "toasts_esc_flash_failed"
                         )
+                elif msg_type == "scanEscs":
+                    scan = await MOCK_ESC_FIRMWARE.scan()
+                    if scan is not None:
+                        await websocket.send(json.dumps(scan))
                 elif msg_type == "startThrusterTest":
                     await start_thruster_test(cast(int, payload))
                 elif msg_type == "cancelThrusterTest":

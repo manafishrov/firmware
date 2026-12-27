@@ -1,7 +1,6 @@
 """Wire compatibility, actual-apply barriers and stale authority regression tests."""
 
 import asyncio
-from pathlib import Path
 import struct
 import time
 from unittest.mock import AsyncMock, Mock
@@ -10,6 +9,7 @@ import numpy as np
 import pytest
 
 from rov_firmware import esc_firmware, pico_protocol as wire
+from rov_firmware.esc_bundle import EscBundle
 from rov_firmware.models.config import PartialRovConfig, RovConfig
 from rov_firmware.models.sensors import PressureData
 from rov_firmware.pico_control import PicoControl
@@ -164,8 +164,8 @@ def test_settings_commit_acknowledges_protocol_for_esc_flash_preflight(
     endpoint.session = 123
     endpoint._negotiated = True
     acknowledge_settings_transaction(endpoint, monkeypatch)
-    image = (Path("esc-v2.20.0.bin"), "2.20.0", b"image")
-    monkeypatch.setattr(esc_firmware, "_resolve_validated_image", lambda: image)
+    bundle = EscBundle("2.20.0", {})
+    monkeypatch.setattr(esc_firmware, "load_esc_bundle", lambda: bundle)
     monkeypatch.setattr(
         endpoint.serial, "ensure_connection", AsyncMock(return_value=True)
     )
@@ -178,7 +178,7 @@ def test_settings_commit_acknowledges_protocol_for_esc_flash_preflight(
     assert endpoint.serial.mcu_protocol_config == ("dshot", 300)
     assert (
         asyncio.run(esc_firmware._preflight_update(endpoint.state, endpoint.serial))
-        == image
+        == bundle
     )
 
 

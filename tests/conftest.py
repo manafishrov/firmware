@@ -24,6 +24,9 @@ def rov_state(monkeypatch, tmp_path):
         "_RECOVERY_JOURNAL_PATH",
         tmp_path / "esc-firmware-update.json",
     )
+    monkeypatch.setattr(
+        esc_recovery, "_CHOSEN_BOARDS_PATH", tmp_path / "esc-chosen-boards.json"
+    )
     monkeypatch.setattr(pico_recovery, "_MARKER", tmp_path / "pico-update-pending")
     monkeypatch.setenv("MANAFISH_DATA_DIR", str(tmp_path))
     state = RovState.__new__(RovState)

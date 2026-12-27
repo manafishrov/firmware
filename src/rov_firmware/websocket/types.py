@@ -19,3 +19,6 @@ class MessageType(StrEnum):
     TELEMETRY = "telemetry"
     FLASH_MCU_FIRMWARE = "flashMcuFirmware"
     FLASH_ESC_FIRMWARE = "flashEscFirmware"
+    FLASH_ESCS = "flashEscs"
+    SCAN_ESCS = "scanEscs"
+    ESC_SCAN = "escScan"

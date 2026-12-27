@@ -2,15 +2,22 @@
 
 from typing import cast
 
-from ..esc_firmware import flash_esc_firmware
+from ..esc_firmware import flash_esc_firmware, scan_escs
 from ..log import log_warn
 from ..models.config import (
     McuBoard,
     ThrusterTest,
 )
+from ..models.esc import EscSelection
 from ..rov_state import RovState
 from ..serial import SerialManager
-from .message import ImportConfigPayload, SetConfigPayload, WebsocketMessage
+from .message import (
+    EscScanResult,
+    ImportConfigPayload,
+    SetConfigPayload,
+    WebsocketMessage,
+)
+from .queue import get_message_queue
 from .receive.actions import (
     handle_cancel_thruster_test,
     handle_start_thruster_test,
@@ -69,6 +76,15 @@ async def handle_message(
             handle_confirm_config(state, cast(str, payload))
         case MessageType.FLASH_ESC_FIRMWARE:
             _ = await flash_esc_firmware(state, serial_manager, show_toasts=True)
+        case MessageType.FLASH_ESCS:
+            selection = cast(EscSelection, payload)
+            _ = await flash_esc_firmware(
+                state, serial_manager, selection, show_toasts=True
+            )
+        case MessageType.SCAN_ESCS:
+            scan = await scan_escs(state, serial_manager)
+            if scan is not None:
+                await get_message_queue().put(EscScanResult(payload=scan))
         case _:
             if not await _handle_payload_message(state, payload, message):
                 log_warn(f"Received unhandled message type: {message.type}")

@@ -1,4 +1,6 @@
 import asyncio
+import dataclasses
+import hashlib
 from pathlib import Path
 import struct
 from typing import cast
@@ -8,33 +10,67 @@ import pytest
 
 from rov_firmware import esc_firmware
 from rov_firmware.constants import (
-    ESC_FIRMWARE_APPLICATION_ADDRESS,
-    ESC_FIRMWARE_EEPROM_ADDRESS,
-    ESC_FIRMWARE_IMAGE_SIZE,
     ESC_FIRMWARE_USB_CONTROL_PACKET_SIZE,
     ESC_FIRMWARE_USB_DATA_PAYLOAD_SIZE,
     ESC_FIRMWARE_USB_STATUS_PACKET_SIZE,
 )
-from rov_firmware.esc_recovery import recovery_journal_exists
+from rov_firmware.esc_bundle import EscBundle, EscImage
+from rov_firmware.esc_plan import EscJob, EscReport
+from rov_firmware.esc_recovery import chosen_esc_images, recovery_journal_exists
+from rov_firmware.models.esc import EscEngine, EscSelection, EscState
 from rov_firmware.serial import SerialManager
 
 
-def _valid_image() -> bytes:
-    image = bytearray([0xFF]) * ESC_FIRMWARE_IMAGE_SIZE
-    struct.pack_into(
-        "<II", image, 0, 0x20001000, ESC_FIRMWARE_APPLICATION_ADDRESS + 0x101
-    )
-    image[-32 : -32 + len(esc_firmware._TARGET_NAME)] = esc_firmware._TARGET_NAME
-    metadata = esc_firmware._RELEASE_MAGIC + b"2.20.0\0"
-    image[64 : 64 + len(metadata)] = metadata
-    return bytes(image)
+ESC_FIRMWARE_IMAGE_SIZE = 27648
+AM60 = "am32/SKYSTARS_AM60_V2_F421"
+F60 = "am32/SKYSTARS_F60_F421"
+BLUEJAY = "bluejay/A_H_05"
 
 
-def _hex_record(record_type: int, address: int, data: bytes) -> str:
-    record = bytearray((len(data), address >> 8, address & 0xFF, record_type))
-    record.extend(data)
-    record.append((-sum(record)) & 0xFF)
-    return f":{record.hex().upper()}"
+def _bundle(folder: Path) -> EscBundle:
+    images = {}
+    for name, tested, size in (
+        (AM60, True, 27648),
+        (F60, False, 27648),
+        (BLUEJAY, False, 7168),
+    ):
+        engine, board = name.split("/")
+        data = board.encode().ljust(size, b"\xff")
+        path = folder / f"{engine}-{board}.bin"
+        path.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        images[name] = EscImage(
+            EscEngine(engine), board, None, tested, size, digest, path
+        )
+    return EscBundle("2.20.0", images)
+
+
+def _am60_bank(absent: tuple[int, ...] = ()) -> list[EscReport]:
+    return [
+        EscReport(slot, EscState.ABSENT)
+        if slot in absent
+        else EscReport(slot, EscState.DETECTED, EscEngine.AM32, 0x1F, board=AM60[5:])
+        for slot in range(8)
+    ]
+
+
+def _upload(image: bytes = b"x", slots: tuple[int, ...] = tuple(range(8))):
+    return esc_firmware._Upload(image, EscEngine.AM32, slots)
+
+
+@pytest.fixture
+def esc_bank(tmp_path, monkeypatch):
+    """Provide a bundle and eight AM60 ESCs, without a Pico to talk to."""
+    bank = Mock(bundle=_bundle(tmp_path), reports=_am60_bank())
+    monkeypatch.setattr(esc_firmware, "load_esc_bundle", lambda: bank.bundle)
+
+    async def scan(_reader, _writer, reports, **_kwargs):
+        reports.update((report.slot, report) for report in bank.reports)
+
+    monkeypatch.setattr(esc_firmware, "_scan_escs", scan)
+    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
+    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
+    return bank
 
 
 def _status_packet(  # noqa: PLR0913 - mirrors the status packet fields
@@ -58,98 +94,6 @@ def _status_packet(  # noqa: PLR0913 - mirrors the status packet fields
     return bytes(packet)
 
 
-def test_load_esc_firmware_image_accepts_exact_target_binary(tmp_path):
-    path = tmp_path / "esc-v2.20.0.bin"
-    expected = _valid_image()
-    path.write_bytes(expected)
-
-    assert esc_firmware.load_esc_firmware_image(path) == expected
-
-
-def test_load_esc_firmware_image_rejects_renamed_release(tmp_path):
-    path = tmp_path / "esc-v2.20.1.bin"
-    path.write_bytes(_valid_image())
-
-    with pytest.raises(
-        esc_firmware.EscFirmwareUpdateError, match=r"does not match embedded 2\.20\.0"
-    ):
-        esc_firmware.load_esc_firmware_image(path)
-
-
-def test_load_esc_firmware_image_normalizes_sparse_intel_hex(tmp_path):
-    expected = _valid_image()
-    path = tmp_path / "esc-v2.20.0.hex"
-    path.write_text(
-        "\n".join(
-            (
-                _hex_record(4, 0, b"\x08\x00"),
-                _hex_record(0, 0x1000, expected[:8]),
-                _hex_record(0, 0x1040, expected[64:96]),
-                _hex_record(0, 0x7BE0, expected[-32:]),
-                _hex_record(1, 0, b""),
-            )
-        ),
-        encoding="ascii",
-    )
-
-    assert esc_firmware.load_esc_firmware_image(path) == expected
-
-
-def test_load_esc_firmware_image_rejects_bootloader_write(tmp_path):
-    path = tmp_path / "esc-v2.20.0.hex"
-    path.write_text(
-        "\n".join(
-            (
-                _hex_record(4, 0, b"\x08\x00"),
-                _hex_record(0, 0, b"unsafe"),
-                _hex_record(1, 0, b""),
-            )
-        ),
-        encoding="ascii",
-    )
-
-    with pytest.raises(
-        esc_firmware.EscFirmwareUpdateError, match="outside the application"
-    ):
-        esc_firmware.load_esc_firmware_image(path)
-
-
-def test_load_esc_firmware_image_rejects_reset_handler_in_eeprom(tmp_path):
-    path = tmp_path / "esc-v2.20.0.bin"
-    image = bytearray(_valid_image())
-    struct.pack_into("<I", image, 4, ESC_FIRMWARE_EEPROM_ADDRESS + 1)
-    path.write_bytes(image)
-
-    with pytest.raises(
-        esc_firmware.EscFirmwareUpdateError, match="invalid reset handler"
-    ):
-        esc_firmware.load_esc_firmware_image(path)
-
-
-def test_load_esc_firmware_image_rejects_non_thumb_reset_handler(tmp_path):
-    path = tmp_path / "esc-v2.20.0.bin"
-    image = bytearray(_valid_image())
-    struct.pack_into("<I", image, 4, ESC_FIRMWARE_APPLICATION_ADDRESS + 0x100)
-    path.write_bytes(image)
-
-    with pytest.raises(
-        esc_firmware.EscFirmwareUpdateError, match="invalid reset handler"
-    ):
-        esc_firmware.load_esc_firmware_image(path)
-
-
-def test_resolve_esc_firmware_prefers_latest_version_and_binary(tmp_path, monkeypatch):
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    firmware_dir = tmp_path / "esc-firmware"
-    firmware_dir.mkdir()
-    (firmware_dir / "esc-v2.19.0.bin").touch()
-    (firmware_dir / "esc-v2.20.0-rc.2.hex").touch()
-    preferred = firmware_dir / "esc-v2.20.0-rc.2.bin"
-    preferred.touch()
-
-    assert esc_firmware.resolve_esc_firmware() == (preferred, "2.20.0-rc.2")
-
-
 @pytest.mark.parametrize(
     ("version", "valid"),
     [
@@ -168,12 +112,14 @@ def test_esc_firmware_version_requires_strict_semver(version, valid):
 
 
 def test_usb_packets_have_fixed_sizes_and_checksums():
-    image = _valid_image()
-    begin = esc_firmware._control_packet(esc_firmware._Command.BEGIN, 1, image)
+    image = bytes(ESC_FIRMWARE_IMAGE_SIZE)
+    upload = esc_firmware._Upload(image, EscEngine.BLUEJAY, (4, 7), chosen_by_hand=True)
+    begin = esc_firmware._control_packet(esc_firmware._Command.BEGIN, 1, upload)
     data, received = esc_firmware._data_packet(image, 1, 1, 0)
 
     assert len(begin) == ESC_FIRMWARE_USB_CONTROL_PACKET_SIZE
     assert esc_firmware._checksum(begin[:-1]) == begin[-1]
+    assert tuple(begin[9:11]) == (0x83, 0b1001_0000)
     assert len(data) == 64
     assert esc_firmware._checksum(data[:-1]) == data[-1]
     assert received == ESC_FIRMWARE_USB_DATA_PAYLOAD_SIZE
@@ -187,7 +133,7 @@ def test_begin_packet_rejects_mismatched_configured_size(monkeypatch):
     )
 
     with pytest.raises(esc_firmware.EscFirmwareUpdateError, match="configured size"):
-        esc_firmware._control_packet(esc_firmware._Command.BEGIN, 1, _valid_image())
+        esc_firmware._control_packet(esc_firmware._Command.BEGIN, 1, _upload())
 
 
 def test_update_preserves_status_bytes_between_upload_and_flash():
@@ -217,7 +163,7 @@ def test_update_preserves_status_bytes_between_upload_and_flash():
         reader.feed_eof()
         recording_writer = RecordingWriter()
         writer = cast(asyncio.StreamWriter, recording_writer)
-        await esc_firmware._run_update(reader, writer, image, transaction_id=1)
+        await esc_firmware._run_update(reader, writer, _upload(image), transaction_id=1)
         return recording_writer.packets
 
     packets = asyncio.run(run_update())
@@ -240,7 +186,7 @@ def test_precommit_updater_failure_confirms_no_esc_was_modified():
         await esc_firmware._run_update(
             reader,
             cast(asyncio.StreamWriter, RecordingWriter()),
-            b"x",
+            _upload(),
             transaction_id=1,
         )
 
@@ -279,7 +225,7 @@ def test_recovery_journal_failure_prevents_commit(rov_state, monkeypatch):
         await esc_firmware._run_update(
             reader,
             cast(asyncio.StreamWriter, writer),
-            image,
+            _upload(image),
             transaction_id=1,
             on_commit_started=lambda: esc_firmware.set_esc_firmware_recovery_required(
                 rov_state, "2.20.0"
@@ -419,19 +365,19 @@ def test_flash_status_reports_monotonic_per_esc_progress():
 
     assert not esc_firmware._handle_flash_status(
         (esc_firmware._Status.ENTERING_BOOTLOADER, 0xFF, 0, 0, 1, 0),
-        ESC_FIRMWARE_IMAGE_SIZE,
+        _upload(bytes(ESC_FIRMWARE_IMAGE_SIZE)),
         callback,
         set(),
     )
     assert not esc_firmware._handle_flash_status(
         (esc_firmware._Status.MOTOR_BEGIN, 3, 0, ESC_FIRMWARE_IMAGE_SIZE // 2, 1, 0),
-        ESC_FIRMWARE_IMAGE_SIZE,
+        _upload(bytes(ESC_FIRMWARE_IMAGE_SIZE)),
         callback,
         set(),
     )
     assert esc_firmware._handle_flash_status(
         (esc_firmware._Status.COMPLETE, 0xFF, 0, 0, 1, 0),
-        ESC_FIRMWARE_IMAGE_SIZE,
+        _upload(bytes(ESC_FIRMWARE_IMAGE_SIZE)),
         callback,
         set(),
     )
@@ -442,6 +388,19 @@ def test_flash_status_reports_monotonic_per_esc_progress():
     assert progress[2] == (100, 7)
 
 
+def test_wrong_board_failure_names_the_esc_and_needs_no_recovery():
+    with pytest.raises(esc_firmware._PostCommitFailureError) as failure:
+        esc_firmware._handle_flash_status(
+            (esc_firmware._Status.FAILED, 4, 11, 0, 1, 0),
+            _upload(bytes(ESC_FIRMWARE_IMAGE_SIZE)),
+            None,
+            set(),
+        )
+
+    assert str(failure.value).startswith("ESC 5 failed because it is not the board")
+    assert not failure.value.recovery_required
+
+
 def test_flash_status_reports_friendly_one_based_failure():
     with pytest.raises(
         esc_firmware.EscFirmwareUpdateError,
@@ -449,7 +408,7 @@ def test_flash_status_reports_friendly_one_based_failure():
     ):
         esc_firmware._handle_flash_status(
             (esc_firmware._Status.FAILED, 3, esc_firmware._Error.VERIFY, 0, 1, 0),
-            ESC_FIRMWARE_IMAGE_SIZE,
+            _upload(bytes(ESC_FIRMWARE_IMAGE_SIZE)),
             None,
             set(),
         )
@@ -476,7 +435,7 @@ def _run_committed_update(statuses: bytes, progress=None) -> frozenset[int]:
         return await esc_firmware._run_update(
             reader,
             cast(asyncio.StreamWriter, NullWriter()),
-            image,
+            _upload(image),
             progress,
             transaction_id=1,
         )
@@ -547,7 +506,7 @@ def test_preflight_requires_live_dshot_acknowledgement(rov_state):
 
 
 def test_preflight_allows_recovery_retry_without_runtime_config_ack(
-    rov_state, monkeypatch
+    rov_state, esc_bank
 ):
     class RecoverySerialManager:
         mcu_protocol_config = None
@@ -555,13 +514,7 @@ def test_preflight_allows_recovery_retry_without_runtime_config_ack(
         async def ensure_connection(self):
             return True
 
-    image = _valid_image()
     rov_state.esc_firmware_recovery_required = True
-    monkeypatch.setattr(
-        esc_firmware,
-        "_resolve_validated_image",
-        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", image),
-    )
 
     release = asyncio.run(
         esc_firmware._preflight_update(
@@ -570,13 +523,12 @@ def test_preflight_allows_recovery_retry_without_runtime_config_ack(
         )
     )
 
-    assert release == (Path("esc-v2.20.0.bin"), "2.20.0", image)
+    assert release is esc_bank.bundle
 
 
 def test_concurrent_flash_request_is_rejected_and_success_updates_live_state(
-    rov_state, monkeypatch
+    rov_state, monkeypatch, esc_bank
 ):
-    image = _valid_image()
     connection_started = asyncio.Event()
     allow_connection = asyncio.Event()
 
@@ -603,9 +555,10 @@ def test_concurrent_flash_request_is_rejected_and_success_updates_live_state(
             self.protocol_config_invalidated = True
 
     async def fake_run_update(
-        _reader, _writer, firmware, _progress, *, on_commit_started
+        _reader, _writer, upload, _progress, *, on_commit_started, **_kwargs
     ):
-        assert firmware == image
+        assert upload.image == esc_bank.bundle.images[AM60].read()
+        assert upload.slots == tuple(range(8)) and not upload.chosen_by_hand
         on_commit_started()
         return frozenset()
 
@@ -613,13 +566,7 @@ def test_concurrent_flash_request_is_rejected_and_success_updates_live_state(
         fake_manager = FakeSerialManager()
         manager = cast(SerialManager, fake_manager)
         rov_state.system_status.thruster_control_ready = True
-        monkeypatch.setattr(
-            esc_firmware,
-            "_resolve_validated_image",
-            lambda: (Path("esc-v2.20.0.bin"), "2.20.0", image),
-        )
         monkeypatch.setattr(esc_firmware, "_run_update", fake_run_update)
-        monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
 
         first = asyncio.create_task(
             esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
@@ -639,8 +586,8 @@ def test_concurrent_flash_request_is_rejected_and_success_updates_live_state(
     assert not rov_state.esc_firmware_recovery_required
 
 
+@pytest.mark.usefixtures("esc_bank")
 def test_cancelled_flash_aborts_updater_and_clears_state(rov_state, monkeypatch):
-    image = _valid_image()
 
     class RecordingWriter:
         def __init__(self):
@@ -673,13 +620,7 @@ def test_cancelled_flash_aborts_updater_and_clears_state(rov_state, monkeypatch)
 
     manager = FakeSerialManager()
     rov_state.system_status.thruster_control_ready = True
-    monkeypatch.setattr(
-        esc_firmware,
-        "_resolve_validated_image",
-        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", image),
-    )
     monkeypatch.setattr(esc_firmware, "_run_update", cancelled_update)
-    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(
@@ -694,10 +635,10 @@ def test_cancelled_flash_aborts_updater_and_clears_state(rov_state, monkeypatch)
     assert not rov_state.mcu_flashing
 
 
+@pytest.mark.usefixtures("esc_bank")
 def test_failure_after_commit_keeps_thrusters_blocked_for_recovery_retry(
     rov_state, monkeypatch
 ):
-    image = _valid_image()
 
     class RecordingWriter:
         def write(self, _packet):
@@ -723,7 +664,7 @@ def test_failure_after_commit_keeps_thrusters_blocked_for_recovery_retry(
             return self.writer
 
     async def failed_update(
-        _reader, _writer, _firmware, _progress, *, on_commit_started
+        _reader, _writer, _upload, _progress, *, on_commit_started, **_kwargs
     ):
         on_commit_started()
         msg = "ESC 1 failed"
@@ -731,13 +672,7 @@ def test_failure_after_commit_keeps_thrusters_blocked_for_recovery_retry(
 
     manager = FakeSerialManager()
     rov_state.system_status.thruster_control_ready = True
-    monkeypatch.setattr(
-        esc_firmware,
-        "_resolve_validated_image",
-        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", image),
-    )
     monkeypatch.setattr(esc_firmware, "_run_update", failed_update)
-    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
 
     succeeded = asyncio.run(
         esc_firmware.flash_esc_firmware(
@@ -752,10 +687,8 @@ def test_failure_after_commit_keeps_thrusters_blocked_for_recovery_retry(
     assert not rov_state.system_status.thruster_control_ready
 
 
-def test_connection_loss_before_programming_sets_terminal_failure(
-    rov_state, monkeypatch
-):
-    image = _valid_image()
+@pytest.mark.usefixtures("esc_bank")
+def test_connection_loss_before_programming_sets_terminal_failure(rov_state):
 
     class DisconnectedSerialManager:
         def __init__(self):
@@ -774,12 +707,6 @@ def test_connection_loss_before_programming_sets_terminal_failure(
             msg = "Serial not initialized"
             raise RuntimeError(msg)
 
-    monkeypatch.setattr(
-        esc_firmware,
-        "_resolve_validated_image",
-        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", image),
-    )
-    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
     rov_state.system_status.thruster_control_ready = True
 
     succeeded = asyncio.run(
@@ -841,55 +768,42 @@ def test_live_version_confirmation_has_a_bounded_timeout(rov_state):
     )
 
 
-def test_successful_update_with_skipped_escs_confirms_only_flashed_escs(
-    rov_state, monkeypatch
-):
-    toasts: list[esc_firmware.ToastContent] = []
+def _job(bundle: EscBundle, image: str, *slots: int) -> EscJob:
+    return EscJob(bundle.images[image], slots, chosen_by_hand=False)
+
+
+def test_only_am32_escs_have_to_confirm_their_version(rov_state, monkeypatch, tmp_path):
+    keys: list[str] = []
 
     def record_toast(*, identifier, content, action):
         assert identifier == esc_firmware.ESC_FIRMWARE_FLASH_TOAST_ID
         assert action is None
-        toasts.append(content)
+        keys.append(content.message_key)
 
     monkeypatch.setattr(esc_firmware, "toast_loading", record_toast)
     monkeypatch.setattr(esc_firmware, "toast_success", record_toast)
     rov_state.esc_firmware_update.target_version = "2.20.0"
+    bundle = _bundle(tmp_path)
 
     esc_firmware._finish_successful_update(
-        rov_state, "2.20.0", frozenset(range(7)), show_toasts=True
+        rov_state,
+        "2.20.0",
+        [_job(bundle, BLUEJAY, 4, 5), _job(bundle, AM60, 7)],
+        show_toasts=True,
     )
     assert rov_state.esc_firmware_confirmation_escs == (7,)
+    esc_firmware.check_esc_firmware_confirmation(rov_state, now=1.0)
+    assert rov_state.esc_firmware_update.stage == "awaitingTelemetry"
     rov_state.device_info.esc_firmware_versions = [None] * 7 + ["2.20.0"]
     esc_firmware.check_esc_firmware_confirmation(rov_state, now=1.0)
-
     assert rov_state.esc_firmware_update.stage == "succeeded"
-    assert not rov_state.esc_firmware_recovery_required
-    assert [toast.message_key for toast in toasts] == [
-        "toasts_esc_flash_confirming",
-        "toasts_esc_flash_success",
-    ]
-    for toast in toasts:
-        assert toast.description_key == "toasts_esc_flash_skipped_description"
-        assert toast.description_args == {"escs": "1, 2, 3, 4, 5, 6, 7"}
 
-
-def test_full_bank_success_toast_has_no_skipped_description(rov_state, monkeypatch):
-    toasts: list[esc_firmware.ToastContent] = []
-    monkeypatch.setattr(
-        esc_firmware,
-        "toast_success",
-        lambda **kwargs: toasts.append(kwargs["content"]),
+    esc_firmware._finish_successful_update(
+        rov_state, "2.20.0", [_job(bundle, BLUEJAY, 4)], show_toasts=True
     )
-    rov_state.esc_firmware_update.stage = (
-        esc_firmware.EscFirmwareUpdateStage.AWAITING_TELEMETRY
-    )
-    rov_state.esc_firmware_update.target_version = "2.20.0"
-    rov_state.esc_firmware_confirmation_toasts = True
-    rov_state.device_info.esc_firmware_versions = ["2.20.0"] * 8
-
     esc_firmware.check_esc_firmware_confirmation(rov_state, now=1.0)
-
-    assert [toast.description_key for toast in toasts] == [None]
+    assert rov_state.esc_firmware_update.stage == "succeeded"
+    assert keys == ["toasts_esc_flash_confirming", "toasts_esc_flash_success"] * 2
 
 
 def test_live_version_confirmation_timeout_reports_only_flashed_escs(rov_state):
@@ -921,10 +835,9 @@ def test_rejected_flash_does_not_interrupt_normal_pico_control(rov_state, monkey
     assert "acknowledged" in rov_state.esc_firmware_update.error
 
 
-def test_repeat_flash_during_confirmation_preserves_pending_result(rov_state):
-    esc_firmware._finish_successful_update(
-        rov_state, "2.20.0", frozenset(range(3, 8)), show_toasts=False
-    )
+def test_repeat_flash_during_confirmation_preserves_pending_result(rov_state, tmp_path):
+    jobs = [_job(_bundle(tmp_path), AM60, 0, 1, 2)]
+    esc_firmware._finish_successful_update(rov_state, "2.20.0", jobs, show_toasts=False)
     update = rov_state.esc_firmware_update
     update.target_version = "2.20.0"
     assert not asyncio.run(
@@ -938,6 +851,7 @@ def test_repeat_flash_during_confirmation_preserves_pending_result(rov_state):
     assert update.stage == "succeeded"
 
 
+@pytest.mark.usefixtures("esc_bank")
 def test_stalled_esc_write_and_abort_release_maintenance(rov_state, monkeypatch):
     manager = SerialManager(rov_state)
     manager.record_committed_protocol_config("dshot", rov_state.rov_config.dshot_speed)
@@ -950,13 +864,7 @@ def test_stalled_esc_write_and_abort_release_maintenance(rov_state, monkeypatch)
     monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
     monkeypatch.setattr(manager, "get_writer", lambda: writer)
     monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
-    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
     monkeypatch.setattr(esc_firmware, "_UPLOAD_ACK_TIMEOUT_S", 0)
-    monkeypatch.setattr(
-        esc_firmware,
-        "_resolve_validated_image",
-        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", _valid_image()),
-    )
 
     assert not asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
@@ -969,7 +877,7 @@ def test_stalled_esc_write_and_abort_release_maintenance(rov_state, monkeypatch)
 
 
 def test_ten_percent_failure_allows_retry_but_keeps_partial_write_locked(
-    rov_state, monkeypatch
+    rov_state, monkeypatch, esc_bank
 ):
     manager = SerialManager(rov_state)
     manager.record_committed_protocol_config("dshot", rov_state.rov_config.dshot_speed)
@@ -978,24 +886,18 @@ def test_ten_percent_failure_allows_retry_but_keeps_partial_write_locked(
     monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
     monkeypatch.setattr(manager, "get_writer", lambda: writer)
     monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
-    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
-    monkeypatch.setattr(
-        esc_firmware,
-        "_resolve_validated_image",
-        lambda: (Path("esc-v2.20.0.bin"), "2.20.0", _valid_image()),
-    )
+    esc_bank.reports = _am60_bank(absent=(3, 4, 5, 6, 7))
     outcomes = iter(
         [
             (esc_firmware._Error.BOOTLOADER_CONNECT, 0),
             (esc_firmware._Error.PROGRAM, 1),
             (esc_firmware._Error.BAD_SEQUENCE, 0),
-            frozenset({1, 3, 4, 5, 6, 7}),
-            frozenset(range(3, 8)),
+            frozenset(),
         ]
     )
 
     async def program(
-        _reader, _writer, _image, progress, *, on_commit_started, recovery=False
+        _reader, _writer, _image, progress, *, on_commit_started, recovery, **_kwargs
     ):
         assert recovery == recovery_journal_exists()
         progress(10, None)
@@ -1006,7 +908,7 @@ def test_ten_percent_failure_allows_retry_but_keeps_partial_write_locked(
         error, required = outcome
         esc_firmware._handle_flash_status(
             (esc_firmware._Status.FAILED, 1, error, required, 1, 0),
-            ESC_FIRMWARE_IMAGE_SIZE,
+            _upload(bytes(ESC_FIRMWARE_IMAGE_SIZE)),
             progress,
             set(),
         )
@@ -1030,11 +932,13 @@ def test_ten_percent_failure_allows_retry_but_keeps_partial_write_locked(
     # the next recovery, even after losing the in-memory failure details.
     update.current_esc = None
     update.error = None
+    esc_bank.reports = _am60_bank(absent=(1, 3, 4, 5, 6, 7))
     assert not asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
     )
-    assert "skipped expected ESCs 2" in str(update.error)
+    assert str(update.error).startswith("ESCs 2 still need firmware")
     assert recovery_journal_exists() and update.recovery_required
+    esc_bank.reports = _am60_bank(absent=(3, 4, 5, 6, 7))
     assert asyncio.run(
         esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
     )
@@ -1072,8 +976,8 @@ def test_truncated_log_cannot_hide_an_esc_status(length):
 
 
 def test_failed_slots_survive_another_failure_and_a_pico_recovery_notice(rov_state):
-    esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0", failed_slot=5)
-    esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0", failed_slot=6)
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0", slots=(5,))
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, "2.22.0", slots=(6,))
     esc_firmware.set_esc_firmware_recovery_required(rov_state, None)
     assert esc_firmware.failed_esc_slots() == {5, 6}
 
@@ -1098,25 +1002,323 @@ def test_complete_requires_verified_bytes_for_every_present_esc(done_bytes):
         _run_committed_update(statuses)
 
 
-def test_disconnect_preserves_live_and_newly_programmed_slots(rov_state, monkeypatch):
+def _connected_manager(rov_state, monkeypatch) -> SerialManager:
     manager = SerialManager(rov_state)
+    manager.record_committed_protocol_config("dshot", rov_state.rov_config.dshot_speed)
+    rov_state.system_status.thruster_control_ready = True
+    monkeypatch.setattr(manager, "ensure_connection", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "get_writer", lambda: Mock(drain=AsyncMock()))
     monkeypatch.setattr(manager, "get_reader", asyncio.StreamReader)
-    monkeypatch.setattr(manager, "get_writer", Mock)
-    monkeypatch.setattr(esc_firmware, "_DISARM_SETTLE_S", 0)
-    rov_state.device_info.esc_firmware_versions[6] = "2.22.0"
+    return manager
 
-    async def disconnect(_reader, _writer, _image, progress, *, on_commit_started):
+
+def test_disconnect_keeps_every_esc_of_the_job_locked(rov_state, monkeypatch, esc_bank):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports = _am60_bank(absent=(0, 1, 2, 3, 4, 7))
+
+    async def disconnect(*_args, on_commit_started, **_kwargs):
         on_commit_started()
-        assert esc_firmware.failed_esc_slots() == {6}
-        progress(10, 5)
         raise ConnectionError
 
     monkeypatch.setattr(esc_firmware, "_run_update", disconnect)
-    with pytest.raises(ConnectionError):
-        asyncio.run(
-            esc_firmware._perform_update(
-                rov_state, manager, (Path("esc.bin"), "2.22.0", b"x"), show_toasts=False
-            )
-        )
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
     assert esc_firmware.failed_esc_slots() == {5, 6}
     assert rov_state.esc_firmware_recovery_required
+
+
+def test_each_board_gets_its_own_image(rov_state, monkeypatch, esc_bank):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports[4:] = [
+        EscReport(slot, EscState.NOT_DETECTED, EscEngine.BLUEJAY, 0xB2)
+        for slot in range(4, 8)
+    ]
+    selection = EscSelection(
+        images=[AM60] * 4 + [BLUEJAY] * 4,
+        reported=[AM60[5:]] * 4 + [None] * 4,
+        chosen_by_hand=[5, 6, 7, 8],
+    )
+    uploads = []
+
+    async def program(
+        _reader, _writer, upload, progress, *, on_commit_started, **_kwargs
+    ):
+        on_commit_started()
+        assert esc_firmware.failed_esc_slots() == set(upload.slots)
+        progress(100, upload.slots[-1])
+        uploads.append((upload.engine, upload.slots, upload.chosen_by_hand))
+        return frozenset()
+
+    monkeypatch.setattr(esc_firmware, "_run_update", program)
+    assert asyncio.run(
+        esc_firmware.flash_esc_firmware(
+            rov_state, manager, selection, show_toasts=False
+        )
+    )
+    assert uploads == [
+        (EscEngine.AM32, (0, 1, 2, 3), False),
+        (EscEngine.BLUEJAY, (4, 5, 6, 7), True),
+    ]
+    assert not recovery_journal_exists()
+    assert chosen_esc_images() == {slot: [BLUEJAY] for slot in range(4, 8)}
+
+
+def test_esc_that_reports_an_interrupted_flash_must_be_selected(
+    rov_state, monkeypatch, esc_bank
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports = [
+        dataclasses.replace(report, interrupted=report.slot == 0)
+        for report in _am60_bank()
+    ]
+    update = AsyncMock(return_value=frozenset())
+    monkeypatch.setattr(esc_firmware, "_run_update", update)
+    # The Pi knows that recovery is needed, but not for which ESC.
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, None)
+
+    reported: list[str | None] = [AM60[5:]] * 8
+    others = EscSelection(images=[None] + [AM60] * 7, reported=reported)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, others, show_toasts=False)
+    )
+    assert "ESCs 1 still need firmware" in str(rov_state.esc_firmware_update.error)
+    update.assert_not_awaited()
+    assert recovery_journal_exists()
+
+    first = EscSelection(images=[AM60] + [None] * 7, reported=reported)
+    assert asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, first, show_toasts=False)
+    )
+    assert not recovery_journal_exists()
+
+
+@pytest.mark.parametrize("flash", [False, True])
+def test_interrupted_flash_locks_the_thrusters_even_without_a_record(
+    rov_state, monkeypatch, esc_bank, flash
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports[2] = dataclasses.replace(esc_bank.reports[2], interrupted=True)
+    if flash:
+        # Refused, because it leaves out the ESC that needs it.
+        selection = EscSelection(images=[AM60] + [None] * 7, reported=[AM60[5:]] * 8)
+        assert not asyncio.run(
+            esc_firmware.flash_esc_firmware(
+                rov_state, manager, selection, show_toasts=False
+            )
+        )
+    else:
+        scan = asyncio.run(
+            esc_firmware.scan_escs(rov_state, manager, show_toasts=False)
+        )
+        assert scan is not None and scan.escs[2].interrupted
+    assert rov_state.esc_firmware_recovery_required
+    assert esc_firmware.failed_esc_slots() == {2}
+
+
+@pytest.mark.usefixtures("esc_bank")
+@pytest.mark.parametrize("journal_works", [True, False])
+def test_failed_scan_still_locks_for_an_interrupted_esc(
+    rov_state, monkeypatch, journal_works
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+
+    async def scan(_reader, _writer, reports, **_kwargs):
+        reports[3] = dataclasses.replace(_am60_bank()[3], interrupted=True)
+        msg = "Timed out"
+        raise esc_firmware._PicoStatusTimeoutError(msg)
+
+    monkeypatch.setattr(esc_firmware, "_scan_escs", scan)
+    if not journal_works:
+        fail = Mock(side_effect=OSError("read-only file system"))
+        monkeypatch.setattr(esc_firmware, "mark_recovery_required", fail)
+    assert (
+        asyncio.run(esc_firmware.scan_escs(rov_state, manager, show_toasts=False))
+        is None
+    )
+    assert rov_state.esc_firmware_update.error == "Timed out"
+    assert rov_state.esc_firmware_recovery_required
+    assert rov_state.esc_firmware_update.recovery_required
+    assert esc_firmware.failed_esc_slots() == ({3} if journal_works else set())
+
+
+def test_refused_job_does_not_lock_escs_after_an_earlier_one_was_repaired(
+    rov_state, monkeypatch, esc_bank
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports[1] = EscReport(
+        1, EscState.DETECTED, EscEngine.AM32, 0x1F, board=F60[5:]
+    )
+    esc_firmware.set_esc_firmware_recovery_required(rov_state, None, slots=(0,))
+
+    async def program(_reader, _writer, upload, _progress, *, on_commit_started, **_k):
+        on_commit_started()
+        if upload.slots == (1,):
+            msg = "ESC 2 was refused"
+            raise esc_firmware._PostCommitFailureError(msg, recovery_required=False)
+        return frozenset()
+
+    monkeypatch.setattr(esc_firmware, "_run_update", program)
+    selection = EscSelection(
+        images=[AM60, F60] + [None] * 6,
+        reported=[AM60[5:], F60[5:]] + [AM60[5:]] * 6,
+    )
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(
+            rov_state, manager, selection, show_toasts=False
+        )
+    )
+    assert not recovery_journal_exists()
+    assert not rov_state.esc_firmware_recovery_required
+
+
+@pytest.mark.usefixtures("esc_bank")
+def test_failure_does_not_lock_an_esc_that_was_skipped(rov_state, monkeypatch):
+    manager = _connected_manager(rov_state, monkeypatch)
+
+    async def fail_first(*_args, on_commit_started, **_kwargs):
+        on_commit_started()
+        msg = "ESC 1 failed"
+        failure = esc_firmware._PostCommitFailureError(
+            msg, recovery_required=True, failed_slot=0
+        )
+        failure.skipped = frozenset({1})
+        raise failure
+
+    monkeypatch.setattr(esc_firmware, "_run_update", fail_first)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert esc_firmware.failed_esc_slots() == {0, 2, 3, 4, 5, 6, 7}
+
+
+def test_failure_reports_which_escs_were_skipped():
+    statuses = _status_packet(
+        esc_firmware._Status.MOTOR_SKIPPED, motor=1, error=7
+    ) + _status_packet(esc_firmware._Status.FAILED, 1, motor=0, error=9)
+    with pytest.raises(esc_firmware._PostCommitFailureError) as failure:
+        _run_committed_update(statuses)
+    assert failure.value.skipped == {1}
+
+
+@pytest.mark.usefixtures("esc_bank")
+@pytest.mark.parametrize("was_unresolved", [False, True])
+def test_removed_esc_keeps_the_lock_only_if_it_was_unresolved(
+    rov_state, monkeypatch, was_unresolved
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    if was_unresolved:
+        esc_firmware.set_esc_firmware_recovery_required(rov_state, None, slots=(1,))
+
+    async def skip_second(*_args, on_commit_started, **_kwargs):
+        on_commit_started()
+        return frozenset({1})
+
+    monkeypatch.setattr(esc_firmware, "_run_update", skip_second)
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(rov_state, manager, show_toasts=False)
+    )
+    assert "ESCs 2 stopped responding" in str(rov_state.esc_firmware_update.error)
+    assert esc_firmware.failed_esc_slots() == ({1} if was_unresolved else set())
+    assert rov_state.esc_firmware_recovery_required == was_unresolved
+
+
+def test_failure_of_the_second_board_leaves_the_first_one_done(
+    rov_state, monkeypatch, esc_bank
+):
+    manager = _connected_manager(rov_state, monkeypatch)
+    esc_bank.reports[7] = EscReport(
+        7, EscState.DETECTED, EscEngine.AM32, 0x1F, board=F60[5:]
+    )
+
+    async def program(
+        _reader, _writer, upload, _progress, *, on_commit_started, **_kwargs
+    ):
+        on_commit_started()
+        if upload.slots == (7,):
+            msg = "ESC 8 failed"
+            raise esc_firmware._PostCommitFailureError(
+                msg, recovery_required=True, failed_slot=7
+            )
+        return frozenset()
+
+    monkeypatch.setattr(esc_firmware, "_run_update", program)
+    selection = EscSelection(
+        images=[AM60] * 7 + [F60], reported=[AM60[5:]] * 7 + [F60[5:]]
+    )
+    assert not asyncio.run(
+        esc_firmware.flash_esc_firmware(
+            rov_state, manager, selection, show_toasts=False
+        )
+    )
+    assert esc_firmware.failed_esc_slots() == {7}
+
+
+def _esc_packet(slot: int, state: int, engine: int, chip: int, name: bytes) -> bytes:
+    packet = bytes((0xEA, 1, slot, state, engine, chip, 0)) + name.ljust(32, b"\0")
+    return packet + bytes((esc_firmware._checksum(packet),))
+
+
+def _scan(*packets: bytes) -> list[EscReport]:
+    async def run():
+        reader = asyncio.StreamReader()
+        # Packets can be split anywhere, and mixed with logs and noise.
+        for index in range(0, len(data := b"".join(packets)), 7):
+            reader.feed_data(data[index : index + 7])
+        reader.feed_eof()
+        writer = cast(asyncio.StreamWriter, Mock(drain=AsyncMock()))
+        reports: dict[int, EscReport] = {}
+        await esc_firmware._scan_escs(
+            reader, writer, reports, transaction_id=1, recovery=False
+        )
+        return [reports[slot] for slot in range(8)]
+
+    return asyncio.run(run())
+
+
+def test_scan_reads_what_the_pico_reports_for_every_esc():
+    log = bytearray([esc_firmware.LOG_PACKET_START_BYTE, 1, 2]) + b"hi"
+    log.append(esc_firmware._checksum(log))
+    reports = _scan(
+        _status_packet(esc_firmware._Status.ENTERING_BOOTLOADER),
+        _esc_packet(0, 1, 2, 0x1F, b"SKYSTARS_AM60_V2_F421"),
+        bytes(log),
+        b"\xea\xe9\xb5"[:2],
+        _esc_packet(1, 2, 3, 0xB2, b""),
+        *(_esc_packet(slot, 0, 0, 0, b"") for slot in range(2, 7)),
+        _esc_packet(7, 3, 0, 0, b""),
+        _status_packet(esc_firmware._Status.SCAN_COMPLETE),
+    )
+    assert reports[0] == EscReport(
+        0, EscState.DETECTED, EscEngine.AM32, 0x1F, board="SKYSTARS_AM60_V2_F421"
+    )
+    assert reports[1] == EscReport(1, EscState.NOT_DETECTED, EscEngine.BLUEJAY, 0xB2)
+    assert [report.state for report in reports[2:]] == [EscState.ABSENT] * 5 + [
+        EscState.UNSUPPORTED
+    ]
+
+
+def test_scan_never_guesses_about_a_missing_report():
+    with pytest.raises(esc_firmware.EscFirmwareUpdateError, match="every ESC"):
+        _scan(_status_packet(esc_firmware._Status.SCAN_COMPLETE))
+
+
+def test_scan_explains_an_old_pico():
+    failed = _status_packet(
+        esc_firmware._Status.FAILED, motor=0xFF, error=esc_firmware._Error.BAD_PACKET
+    )
+    with pytest.raises(
+        esc_firmware.EscFirmwareUpdateError, match="Flash the Pico first"
+    ):
+        _scan(failed)
+
+
+@pytest.mark.usefixtures("esc_bank")
+def test_scan_for_the_app_restores_normal_control(rov_state, monkeypatch):
+    manager = _connected_manager(rov_state, monkeypatch)
+    scan = asyncio.run(esc_firmware.scan_escs(rov_state, manager, show_toasts=False))
+    assert scan is not None and [esc.image for esc in scan.escs] == [AM60] * 8
+    update = rov_state.esc_firmware_update
+    assert (update.active, update.stage, update.error) == (False, "idle", None)
+    assert not rov_state.mcu_flashing and not recovery_journal_exists()
+    assert manager.mcu_protocol_config is None

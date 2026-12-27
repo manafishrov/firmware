@@ -51,6 +51,8 @@ class EscFirmwareUpdate(CamelCaseModel):
     target_version: str | None = None
     error: str | None = None
     recovery_required: bool = False
+    # Tells the app that it can ask which board each ESC is, and choose images.
+    can_scan: bool = True
 
 
 class SystemStatus(BaseModel):
