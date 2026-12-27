@@ -30,7 +30,10 @@ On Windows, extract the `.zst` with 7-Zip and write the `.img` with Rufus.
 
 The ROV uses `10.10.10.10` and gives out addresses over DHCP on its Ethernet
 port. Connect a computer, or a phone through a USB-C Ethernet adapter, and enter
-that address in the app.
+that address in the app. To connect without a cable, put a
+[Wi-Fi bridge](https://github.com/manafishrov/wifi-bridge) on the tether.
+
+For a shell on the ROV, run `ssh pi@10.10.10.10`. It asks for no password.
 
 ## Development
 
