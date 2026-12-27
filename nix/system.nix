@@ -8,11 +8,11 @@
   username = "pi";
   homeDir = "/home/${username}";
   firmwareSource = ./..;
-  escFirmwareBundle = import ./esc-firmware.nix {
-    inherit pkgs;
-    image = inputs.esc-firmware;
-    version = escFirmwareVersion;
-  };
+  # The unpacked release bundle: a manifest and the image of every board.
+  escFirmwareBundle = let
+    manifest = builtins.fromJSON (builtins.readFile "${inputs.esc-firmware}/manifest.json");
+  in
+    assert "v${manifest.version}" == escFirmwareVersion; inputs.esc-firmware;
 in {
   # The SD image uses ext4 and vfat. The base profile's unused ZFS support
   # can force a full kernel rebuild when its module is missing from caches.

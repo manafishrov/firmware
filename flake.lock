@@ -35,13 +35,13 @@
     "esc-firmware": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-Q9Yrj7Ir0+mnQhSdUnkI/eFheCu+c4JIcvoxi6KiGEo=",
-        "type": "file",
-        "url": "https://github.com/manafishrov/esc-firmware/releases/download/v2.22.0/AM32_SKYSTARS_AM60_V2_F421_2.22.0.bin"
+        "narHash": "sha256-QWNWj1o8vbnAcf++iit1MsGhGA7MTQe+le9glmjxkII=",
+        "type": "tarball",
+        "url": "https://github.com/manafishrov/esc-firmware/releases/download/v3.0.0-rc.1/manafish-esc-v3.0.0-rc.1.tar.gz"
       },
       "original": {
-        "type": "file",
-        "url": "https://github.com/manafishrov/esc-firmware/releases/download/v2.22.0/AM32_SKYSTARS_AM60_V2_F421_2.22.0.bin"
+        "type": "tarball",
+        "url": "https://github.com/manafishrov/esc-firmware/releases/download/v3.0.0-rc.1/manafish-esc-v3.0.0-rc.1.tar.gz"
       }
     },
     "flake-compat": {
@@ -104,25 +104,25 @@
     "mcu-firmware-pico": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-e3Pu3W5OIwd7PoBcV9PSRymrGJ6bLRGw201uVwPdKfE=",
+        "narHash": "sha256-68tVd+Jf6APvG+RUx8zgxao62ykZjG2ISjJuVW4lSwk=",
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico-v1.0.6.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.1.0-rc.1/pico-v1.1.0-rc.1.uf2"
       },
       "original": {
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico-v1.0.6.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.1.0-rc.1/pico-v1.1.0-rc.1.uf2"
       }
     },
     "mcu-firmware-pico2": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-w2qMhAQGIqgrO/7DQpRf+jVuBs4woTFwk053NRzCXCc=",
+        "narHash": "sha256-dbMv2cDQhHT9PfFBkI00bwvLxiw1rEl1/QL/MZi/efw=",
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico2-v1.0.6.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.1.0-rc.1/pico2-v1.1.0-rc.1.uf2"
       },
       "original": {
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico2-v1.0.6.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.1.0-rc.1/pico2-v1.1.0-rc.1.uf2"
       }
     },
     "ms5837-src": {
