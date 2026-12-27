@@ -74,3 +74,13 @@ def test_disconnected_pwm_and_flashing_do_not_report_old_current(rov_state):
     rov_state.esc_firmware_update.active = False
     rov_state.esc_firmware_recovery_required = True
     assert status._current_draw(rov_state) is None
+
+
+def test_battery_distinguishes_no_voltage_from_a_measured_empty_pack(rov_state):
+    voltage = rov_state.mcu_telemetry.voltage
+    voltage[5] = rov_state.rov_config.power.max_battery_voltage
+    assert status.build_status_update(rov_state).payload.battery_percentage == 100
+    voltage[5] = 0
+    assert status.build_status_update(rov_state).payload.battery_percentage is None
+    voltage[5] = rov_state.rov_config.power.min_battery_voltage
+    assert status.build_status_update(rov_state).payload.battery_percentage == 0

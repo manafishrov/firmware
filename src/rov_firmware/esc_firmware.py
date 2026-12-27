@@ -22,11 +22,17 @@ from .constants import (
     ESC_FIRMWARE_USB_DATA_START_BYTE,
     ESC_FIRMWARE_USB_STATUS_PACKET_SIZE,
     ESC_FIRMWARE_USB_STATUS_START_BYTE,
+    LOG_PACKET_START_BYTE,
     NUM_MOTORS,
 )
 from .diagnostics import log_diagnostic
-from .esc_recovery import clear_recovery_required, mark_recovery_required
+from .esc_recovery import (
+    clear_recovery_required,
+    failed_esc_slots,
+    mark_recovery_required,
+)
 from .log import log_error, log_info, log_warn
+from .mcu_log import consume_mcu_log
 from .models.config import ThrusterProtocol
 from .models.system import EscFirmwareUpdateStage
 from .models.toast import ToastContent
@@ -116,9 +122,12 @@ class _PicoStatusTimeoutError(EscFirmwareUpdateError):
 class _PostCommitFailureError(EscFirmwareUpdateError):
     """Updater failure with an explicit Pico recovery-state result."""
 
-    def __init__(self, message: str, *, recovery_required: bool) -> None:
+    def __init__(
+        self, message: str, *, recovery_required: bool, failed_slot: int | None = None
+    ) -> None:
         super().__init__(message)
         self.recovery_required = recovery_required
+        self.failed_slot = failed_slot
 
 
 type _UploadTransport = tuple[
@@ -230,10 +239,15 @@ def _format_updater_failure(motor: int, error: int) -> str:
 
 
 def set_esc_firmware_recovery_required(
-    state: RovState, target_version: str | None
+    state: RovState, target_version: str | None, *, failed_slot: int | None = None
 ) -> None:
     """Persist and expose the ESC bank's recovery-only state."""
-    mark_recovery_required(target_version)
+    expected = tuple(
+        index
+        for index, version in enumerate(state.device_info.esc_firmware_versions)
+        if version is not None
+    )
+    mark_recovery_required(target_version, failed_slot=failed_slot, expected=expected)
     state.esc_firmware_recovery_required = True
     state.esc_firmware_update.recovery_required = True
     state.system_status.thruster_control_ready = False
@@ -471,13 +485,36 @@ async def _write_packet(writer: asyncio.StreamWriter, packet: bytes) -> None:
             transaction=packet[2],
         )
     writer.write(packet)
-    await writer.drain()
+    try:
+        async with asyncio.timeout(_UPLOAD_ACK_TIMEOUT_S):
+            await writer.drain()
+    except TimeoutError as error:
+        msg = "Timed out writing to the Pico ESC firmware updater"
+        raise EscFirmwareUpdateError(msg) from error
     if control:
         log_diagnostic(
             "esc_control_written",
             command=_Command(packet[1]).name,
             transaction=packet[2],
         )
+
+
+def _find_status(buffer: bytearray) -> int:
+    # The flasher owns the serial port. Preserve the Pico's per-attempt
+    # diagnostics, including log packets split across USB reads.
+    while True:
+        status = buffer.find(ESC_FIRMWARE_USB_STATUS_START_BYTE)
+        log = buffer.find(LOG_PACKET_START_BYTE)
+        if log < 0 or 0 <= status < log:
+            return status
+        # Never let a damaged log length consume a subsequent status.
+        end = consume_mcu_log(buffer if status < 0 else buffer[:status], log)
+        if end is None:
+            if status >= 0:
+                return status
+            del buffer[:log]
+            return -1
+        del buffer[:end]
 
 
 async def _read_status(
@@ -490,7 +527,7 @@ async def _read_status(
     invalid_packets = 0
     last_invalid_hex: str | None = None
     while True:
-        start = read_buffer.find(bytes((ESC_FIRMWARE_USB_STATUS_START_BYTE,)))
+        start = _find_status(read_buffer)
         if (
             start >= 0
             and len(read_buffer) >= start + ESC_FIRMWARE_USB_STATUS_PACKET_SIZE
@@ -514,8 +551,8 @@ async def _read_status(
             return status, packet[2], packet[3], value, packet[8], sequence
         if start > 0:
             del read_buffer[:start]
-        elif start < 0 and len(read_buffer) > ESC_FIRMWARE_USB_STATUS_PACKET_SIZE:
-            del read_buffer[:-ESC_FIRMWARE_USB_STATUS_PACKET_SIZE]
+        elif start < 0 and LOG_PACKET_START_BYTE not in read_buffer:
+            read_buffer.clear()
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -738,10 +775,26 @@ async def _flash_all_escs(
 ) -> frozenset[int]:
     """Program the bank and return the zero-based slots the Pico skipped."""
     skipped: set[int] = set()
+    verified: set[int] = set()
     while True:
         status_packet = await _read_status(reader, read_buffer)
         if status_packet[4] != transaction_id:
             continue
+        status, motor, error, value, _, _ = status_packet
+        if status in (_Status.MOTOR_SKIPPED, _Status.MOTOR_BEGIN, _Status.MOTOR_DONE):
+            if motor >= NUM_MOTORS or motor in verified or motor in skipped:
+                msg = "Conflicting ESC slot reports. Retry the update."
+                raise EscFirmwareUpdateError(msg)
+            if status == _Status.MOTOR_DONE and not error and value == image_size:
+                verified.add(motor)
+        if status == _Status.COMPLETE and (
+            error
+            or value != image_size
+            or not verified
+            or verified | skipped != set(range(NUM_MOTORS))
+        ):
+            msg = "Missing ESC verification reports. Retry the update."
+            raise EscFirmwareUpdateError(msg)
         if _handle_flash_status(status_packet, image_size, progress, skipped):
             return frozenset(skipped)
 
@@ -791,6 +844,11 @@ def _handle_flash_status(
         raise _PostCommitFailureError(
             _format_updater_failure(motor, error),
             recovery_required=value != 0,
+            failed_slot=(
+                motor
+                if motor < NUM_MOTORS and error in (_Error.PROGRAM, _Error.VERIFY)
+                else None
+            ),
         )
     if status == _Status.MOTOR_SKIPPED:
         skipped.add(motor)
@@ -934,6 +992,16 @@ async def _perform_update(
         writer = serial_manager.get_writer()
         log_info(f"Flashing present ESCs with ESC firmware {version} from {path}")
 
+        # Live telemetry may be absent on a recovery boot. Persist each newly
+        # observed slot before accepting more progress, even if USB drops.
+        recorded: set[int] = set()
+
+        def record_progress(percent: int, motor: int | None) -> None:
+            if motor is not None and motor not in recorded:
+                set_esc_firmware_recovery_required(state, version, failed_slot=motor)
+                recorded.add(motor)
+            progress(percent, motor)
+
         def mark_commit_started() -> None:
             set_esc_firmware_recovery_required(state, version)
 
@@ -942,7 +1010,7 @@ async def _perform_update(
                 reader,
                 writer,
                 image,
-                progress,
+                record_progress,
                 on_commit_started=mark_commit_started,
                 recovery=True,
             )
@@ -951,9 +1019,16 @@ async def _perform_update(
                 reader,
                 writer,
                 image,
-                progress,
+                record_progress,
                 on_commit_started=mark_commit_started,
             )
+        if missing := skipped.intersection(failed_esc_slots()):
+            msg = (
+                f"Update skipped expected ESCs {_format_escs(missing)}. "
+                "Check their connections and retry. If still missing, wait until "
+                "flashing stops, then cycle separate ESC power with the Pico on."
+            )
+            raise EscFirmwareUpdateError(msg)
         # Force the normal serial reader to request and observe a fresh config
         # acknowledgement. That request starts a new version-discovery round
         # after the updater has released exclusive ownership of the reader.
@@ -1083,7 +1158,9 @@ def check_esc_firmware_confirmation(
         )
 
 
-async def _abort_update(serial_manager: SerialManager) -> None:
+async def _abort_update(state: RovState, serial_manager: SerialManager) -> None:
+    if not state.mcu_flashing:
+        return  # Preflight has no upload to abort. ABORT also inhibits live control.
     with contextlib.suppress(OSError, RuntimeError):
         async with serial_manager.write_lock:
             await _write_packet(
@@ -1098,15 +1175,12 @@ def _release_maintenance(state: RovState, *, pico_maintenance_started: bool) -> 
     state.esc_firmware_update.active = False
 
 
-async def flash_esc_firmware(
-    state: RovState,
-    serial_manager: SerialManager,
-    *,
-    show_toasts: bool = True,
-) -> bool:
-    """Validate and flash the bundled ESC firmware image to every present ESC."""
+def _update_busy(state: RovState, *, show_toasts: bool) -> bool:
+    update = state.esc_firmware_update
+    if update.stage == EscFirmwareUpdateStage.AWAITING_TELEMETRY:
+        log_info("ESC firmware version confirmation is still running.")
+        return True
     if state.mcu_flash_lock.locked():
-        update = state.esc_firmware_update
         if update.active:
             log_info("ESC firmware update is already running.")
             if show_toasts:
@@ -1116,10 +1190,23 @@ async def flash_esc_firmware(
             message = "Another firmware update is already running."
             log_warn(message)
             _notify_esc_flash_error(show_toasts, message)
+        return True
+    return False
+
+
+async def flash_esc_firmware(
+    state: RovState,
+    serial_manager: SerialManager,
+    *,
+    show_toasts: bool = True,
+) -> bool:
+    """Validate and flash the bundled ESC firmware image to every present ESC."""
+    if _update_busy(state, show_toasts=show_toasts):
         return False
 
+    update = state.esc_firmware_update
     async with state.mcu_flash_lock:
-        update = state.esc_firmware_update
+        recovering = state.esc_firmware_recovery_required
         _start_update(state)
         release = None
         try:
@@ -1138,23 +1225,30 @@ async def flash_esc_firmware(
             update.active = False
             update.stage = EscFirmwareUpdateStage.FAILED
             update.error = "ESC firmware update was cancelled."
-            await _abort_update(serial_manager)
+            await _abort_update(state, serial_manager)
             raise
         except (EscFirmwareUpdateError, TimeoutError, OSError, RuntimeError) as error:
             if isinstance(error, _PostCommitFailureError):
                 try:
                     if error.recovery_required:
-                        set_esc_firmware_recovery_required(state, update.target_version)
-                    else:
+                        set_esc_firmware_recovery_required(
+                            state, update.target_version, failed_slot=error.failed_slot
+                        )
+                    elif not recovering:
+                        # A pre-write failure on a retry says nothing about the
+                        # partial write that put the bank into recovery.
                         clear_esc_firmware_recovery_required(state)
                 except OSError as journal_error:
                     log_error(f"Could not update ESC recovery journal: {journal_error}")
-            log_error(f"ESC firmware update failed: {error}")
+            reason = (
+                str(error) or "Timed out waiting for the Pico to enter maintenance."
+            )
+            log_error(f"ESC firmware update failed: {reason}")
             update.active = False
             update.stage = EscFirmwareUpdateStage.FAILED
-            update.error = str(error)
-            _notify_esc_flash_error(show_toasts, str(error))
-            await _abort_update(serial_manager)
+            update.error = reason
+            _notify_esc_flash_error(show_toasts, reason)
+            await _abort_update(state, serial_manager)
             return False
         finally:
             # After preflight, _perform_update latches maintenance before its first

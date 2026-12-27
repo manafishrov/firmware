@@ -104,25 +104,25 @@
     "mcu-firmware-pico": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-GLbIXgP27Zcrm737z4SM9sVYWlK6gCVTr71J8VwXnbU=",
+        "narHash": "sha256-e3Pu3W5OIwd7PoBcV9PSRymrGJ6bLRGw201uVwPdKfE=",
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.5/pico-v1.0.5.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico-v1.0.6.uf2"
       },
       "original": {
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.5/pico-v1.0.5.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico-v1.0.6.uf2"
       }
     },
     "mcu-firmware-pico2": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-/zgm2BVFMnuuI5rt1+bf0TWpnh3q8DDA/vbEQyIu77Q=",
+        "narHash": "sha256-w2qMhAQGIqgrO/7DQpRf+jVuBs4woTFwk053NRzCXCc=",
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.5/pico2-v1.0.5.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico2-v1.0.6.uf2"
       },
       "original": {
         "type": "file",
-        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.5/pico2-v1.0.5.uf2"
+        "url": "https://github.com/manafishrov/mcu-firmware/releases/download/v1.0.6/pico2-v1.0.6.uf2"
       }
     },
     "ms5837-src": {

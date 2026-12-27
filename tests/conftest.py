@@ -3,7 +3,7 @@ import asyncio
 import numpy as np
 import pytest
 
-from rov_firmware import esc_recovery
+from rov_firmware import esc_recovery, pico_recovery
 from rov_firmware.models.config import RovConfig
 from rov_firmware.models.regulator import RegulatorData
 from rov_firmware.models.sensors import ImuData, McuData, PressureData
@@ -24,6 +24,7 @@ def rov_state(monkeypatch, tmp_path):
         "_RECOVERY_JOURNAL_PATH",
         tmp_path / "esc-firmware-update.json",
     )
+    monkeypatch.setattr(pico_recovery, "_MARKER", tmp_path / "pico-update-pending")
     monkeypatch.setenv("MANAFISH_DATA_DIR", str(tmp_path))
     state = RovState.__new__(RovState)
     state.rov_config = RovConfig()
@@ -37,6 +38,7 @@ def rov_state(monkeypatch, tmp_path):
     state.regulator = RegulatorData()
     state.thrusters = ThrusterData(direction_vector=np.zeros(8, dtype=np.float32))
     state.mcu_flashing = False
+    state.pico_recovery_required = False
     state.esc_firmware_recovery_required = False
     state.esc_firmware_confirmation_deadline = None
     state.esc_firmware_confirmation_toasts = False

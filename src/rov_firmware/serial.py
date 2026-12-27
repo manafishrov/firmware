@@ -255,12 +255,10 @@ class SerialManager:
             self.state.system_status.thruster_control_ready = False
             self.state.system_status.thruster_protocol_state = "failed"
             self.state.system_status.thruster_protocol_error = "The thruster protocol reported by the MCU does not match the saved settings."
-        elif self.state.esc_firmware_recovery_required:
+        elif reason := self.state.recovery_reason:
             self.state.system_status.thruster_control_ready = False
             self.state.system_status.thruster_protocol_state = "failed"
-            self.state.system_status.thruster_protocol_error = (
-                ESC_RECOVERY_REQUIRED_REASON
-            )
+            self.state.system_status.thruster_protocol_error = reason
         elif self.state.mcu_flashing:
             self.state.system_status.thruster_control_ready = False
             self.state.system_status.thruster_protocol_state = "synchronizing"

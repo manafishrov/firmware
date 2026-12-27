@@ -21,7 +21,7 @@ async def handle_direction_vector(
         state: The ROV state.
         payload: The direction vector.
     """
-    if state.mcu_flashing or state.esc_firmware_recovery_required:
+    if state.mcu_flashing or state.recovery_reason is not None:
         state.thrusters.direction_vector = None
         return
     state.thrusters.direction_vector = payload.root

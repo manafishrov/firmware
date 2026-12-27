@@ -6,6 +6,8 @@ from .rov_state import RovState
 
 def motor_firmware_operation_blocker(state: RovState) -> str | None:
     """Return why a motor-control feature cannot be enabled right now."""
+    if state.pico_recovery_required:
+        return "Pico firmware recovery must finish first"
     if state.esc_firmware_recovery_required:
         return "ESC firmware recovery must finish first"
     if state.mcu_flashing:
@@ -14,10 +16,17 @@ def motor_firmware_operation_blocker(state: RovState) -> str | None:
 
 
 def disruptive_motor_operation_blocker(
-    state: RovState, *, allow_esc_recovery: bool = False
+    state: RovState,
+    *,
+    allow_esc_recovery: bool = False,
+    allow_pico_recovery: bool = False,
 ) -> str | None:
     """Return why a flash or signal change cannot safely start."""
     blockers = (
+        (
+            state.pico_recovery_required and not allow_pico_recovery,
+            "retry the Pico firmware update first",
+        ),
         (
             state.esc_firmware_recovery_required and not allow_esc_recovery,
             "ESC firmware recovery must finish first",

@@ -235,6 +235,14 @@ class CustomActionRuntime:
                         log_warn(f"Invalid built-in reading {identifier}: {error}")
                         self.publish(identifier, None)
 
+    def connection_catalog(self) -> dict[str, Any]:
+        """Start a session with live status, without replaying pre-connection events."""
+        self._last_status_sample = float("-inf")
+        self.refresh_builtins()
+        self.events.clear()
+        self.catalog_changed = False
+        return self.catalog()
+
     def catalog(self) -> dict[str, Any]:
         """Return definitions and current values, including on reconnect."""
         return {

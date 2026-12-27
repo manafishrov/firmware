@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .pico_control import PicoControl
 
-from .constants import NUM_MOTORS
+from . import pico_recovery
+from .constants import ESC_RECOVERY_REQUIRED_REASON, NUM_MOTORS
 from .esc_recovery import recovery_journal_exists
 from .models.config import RovConfig
 from .models.regulator import RegulatorData
@@ -35,6 +36,7 @@ class RovState:
         self.regulator: RegulatorData = RegulatorData()
         self.thrusters: ThrusterData = ThrusterData()
         self.mcu_flashing: bool = False
+        self.pico_recovery_required = pico_recovery.pending()
         self.esc_firmware_recovery_required: bool = recovery_required
         self.esc_firmware_confirmation_deadline: float | None = None
         self.esc_firmware_confirmation_toasts: bool = False
@@ -45,6 +47,15 @@ class RovState:
         self.mcu_flash_lock = asyncio.Lock()
         self.config_mutation_lock = asyncio.Lock()
         self.pico: PicoControl | None = None
+
+    @property
+    def recovery_reason(self) -> str | None:
+        """Pico recovery comes first because it runs the ESC updater."""
+        if self.pico_recovery_required:
+            return pico_recovery.RECOVERY_REASON
+        if self.esc_firmware_recovery_required:
+            return ESC_RECOVERY_REQUIRED_REASON
+        return None
 
     async def set_desired_attitude(
         self, quaternion: tuple[float, float, float, float]
